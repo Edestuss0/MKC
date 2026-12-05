@@ -1,0 +1,122 @@
+package io.github.edestuss.mkc_core.commands.response
+
+import io.github.edestuss.mkc_core.commands.options.MkcOption
+import io.github.edestuss.mkc_core.commands.options.MkcOptionAccess
+import java.math.BigInteger
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+
+class Response(
+    val headers: ResponseHeaders,
+    val payload: ByteArray = byteArrayOf(),
+    options: List<MkcOption> = emptyList(),
+) {
+    private val mutableOptions = options.toMutableList()
+    val options: List<MkcOption> get() = mutableOptions
+
+    fun setOptionRaw(key: String, value: ByteArray) = putOption(key, value)
+    fun setOptionString(key: String, value: String) =
+        putOption(key, value.toByteArray(StandardCharsets.UTF_8))
+
+    fun setOptionBoolean(key: String, value: Boolean) =
+        putOption(key, byteArrayOf(if (value) 1 else 0))
+
+    fun setOptionByte(key: String, value: Byte) = putOption(key, byteArrayOf(value))
+    fun setOptionUByte(key: String, value: UByte) = putOption(key, byteArrayOf(value.toByte()))
+    fun setOptionShort(key: String, value: Short) =
+        putOption(key, ByteBuffer.allocate(2).order(ByteOrder.BIG_ENDIAN).putShort(value).array())
+
+    fun setOptionUShort(key: String, value: UShort) =
+        putOption(key, ByteBuffer.allocate(2).order(ByteOrder.BIG_ENDIAN).putShort(value.toShort()).array())
+
+    fun setOptionInt(key: String, value: Int) =
+        putOption(key, ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(value).array())
+
+    fun setOptionUInt(key: String, value: UInt) =
+        putOption(key, ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(value.toInt()).array())
+
+    fun setOptionLong(key: String, value: Long) =
+        putOption(key, ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(value).array())
+
+    fun setOptionULong(key: String, value: ULong) =
+        putOption(key, ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(value.toLong()).array())
+
+    fun setOptionInt128(key: String, value: BigInteger) =
+        putOption(key, MkcOptionAccess.signed128(value))
+
+    fun setOptionUInt128(key: String, value: BigInteger) =
+        putOption(key, MkcOptionAccess.unsigned128(value))
+
+    fun setOptionFloat(key: String, value: Float) =
+        putOption(key, ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putFloat(value).array())
+
+    fun setOptionDouble(key: String, value: Double) =
+        putOption(key, ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putDouble(value).array())
+
+    fun payloadString(): String? = MkcOptionAccess.utf8(payload)
+
+    fun getOptionRaw(key: String): ByteArray? = MkcOptionAccess.raw(mutableOptions, key)
+    fun getOptionString(key: String): String? = MkcOptionAccess.string(mutableOptions, key)
+    fun getOptionBoolean(key: String): Boolean? = MkcOptionAccess.boolean(mutableOptions, key)
+
+    fun getOptionByte(key: String): Byte? =
+        MkcOptionAccess.number(mutableOptions, key, Byte.SIZE_BYTES) { it.get() }
+
+    fun getOptionUByte(key: String): UByte? =
+        getOptionRaw(key)?.takeIf { it.size == UByte.SIZE_BYTES }?.get(0)?.toUByte()
+
+    fun getOptionShort(key: String): Short? =
+        MkcOptionAccess.number(mutableOptions, key, Short.SIZE_BYTES) { it.short }
+
+    fun getOptionUShort(key: String): UShort? =
+        getOptionRaw(key)?.takeIf { it.size == UShort.SIZE_BYTES }
+            ?.let { ByteBuffer.wrap(it).order(ByteOrder.BIG_ENDIAN).short.toUShort() }
+
+    fun getOptionInt(key: String): Int? =
+        MkcOptionAccess.number(mutableOptions, key, Int.SIZE_BYTES) { it.int }
+
+    fun getOptionUInt(key: String): UInt? =
+        getOptionRaw(key)?.takeIf { it.size == UInt.SIZE_BYTES }
+            ?.let { ByteBuffer.wrap(it).order(ByteOrder.BIG_ENDIAN).int.toUInt() }
+
+    fun getOptionLong(key: String): Long? =
+        MkcOptionAccess.number(mutableOptions, key, Long.SIZE_BYTES) { it.long }
+
+    fun getOptionULong(key: String): ULong? =
+        getOptionRaw(key)?.takeIf { it.size == ULong.SIZE_BYTES }
+            ?.let { ByteBuffer.wrap(it).order(ByteOrder.BIG_ENDIAN).long.toULong() }
+
+    fun getOptionInt128(key: String): BigInteger? =
+        getOptionRaw(key)?.takeIf { it.size == 16 }?.let(::BigInteger)
+
+    fun getOptionUInt128(key: String): BigInteger? =
+        getOptionRaw(key)?.takeIf { it.size == 16 }?.let { BigInteger(1, it) }
+
+    fun getOptionFloat(key: String): Float? =
+        MkcOptionAccess.number(mutableOptions, key, Float.SIZE_BYTES) { it.float }
+
+    fun getOptionDouble(key: String): Double? =
+        MkcOptionAccess.number(mutableOptions, key, Double.SIZE_BYTES) { it.double }
+
+    private fun putOption(key: String, value: ByteArray) {
+        val keyBytes = key.toByteArray(StandardCharsets.UTF_8)
+        val existingIndex = mutableOptions.indexOfFirst { it.key.contentEquals(keyBytes) }
+        val option = MkcOption(keyBytes, value.copyOf())
+
+        if (existingIndex >= 0) {
+            mutableOptions[existingIndex] = option
+        } else {
+            mutableOptions.add(option)
+        }
+    }
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is Response &&
+            headers == other.headers &&
+            payload.contentEquals(other.payload) &&
+            options == other.options)
+
+    override fun hashCode(): Int =
+        31 * (31 * headers.hashCode() + payload.contentHashCode()) + options.hashCode()
+}
