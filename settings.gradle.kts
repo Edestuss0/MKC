@@ -25,3 +25,4 @@ dependencyResolutionManagement {
 rootProject.name = "mkc"
 include(":mkc_codec")
 include(":mkc_core")
+include(":mkc_network")

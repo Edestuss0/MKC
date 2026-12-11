@@ -7,7 +7,7 @@ const val MIN_HEADER_LEN: Int = 17
 const val RESERVED_SUFFIX: Int = 12
 
 data class MkcFramerConfig(
-    val maxMessageLength: Int = 1_000_000,
+    val maxMessageLength: Int = 10_000_000,
     val headerLength: UByte = MIN_HEADER_LEN.toUByte(),
 
     val opcodePos: UByte = 1u,

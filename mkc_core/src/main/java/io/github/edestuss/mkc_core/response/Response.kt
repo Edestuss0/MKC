@@ -11,6 +11,7 @@ class Response(
     val headers: ResponseHeaders,
     val payload: ByteArray = byteArrayOf(),
     options: List<MkcOption> = emptyList(),
+    val route: ByteArray = byteArrayOf(),
 ) {
     private val mutableOptions = options.toMutableList()
     val options: List<MkcOption> get() = mutableOptions
@@ -113,10 +114,12 @@ class Response(
 
     override fun equals(other: Any?): Boolean =
         this === other || (other is Response &&
-            headers == other.headers &&
-            payload.contentEquals(other.payload) &&
-            options == other.options)
+                headers == other.headers &&
+                payload.contentEquals(other.payload) &&
+                route.contentEquals(other.route) &&
+                options == other.options)
 
     override fun hashCode(): Int =
-        31 * (31 * headers.hashCode() + payload.contentHashCode()) + options.hashCode()
+        31 * (31 * (31 * headers.hashCode() + payload.contentHashCode()) + route.contentHashCode()) +
+                options.hashCode()
 }

@@ -11,22 +11,63 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class MkcCodec(
-    val config: MkcFramerConfig = MkcFramerConfig(),
+    config: MkcFramerConfig = MkcFramerConfig(),
 ) {
-    private val headerSize = config.headerLength.toInt()
-    private val maxFrameSize: Int
+    private data class ConfigState(
+        val config: MkcFramerConfig,
+        val headerSize: Int,
+        val maxFrameSize: Int,
+        val generation: Long,
+    )
 
-    init {
+    @Volatile
+    private var state: ConfigState = createState(config, generation = 0L)
+
+    val config: MkcFramerConfig
+        get() = state.config
+
+    private val headerSize: Int
+        get() = state.headerSize
+
+    private val maxFrameSize: Int
+        get() = state.maxFrameSize
+
+    @Synchronized
+    fun changeConfig(newConfig: MkcFramerConfig) {
+        state = createState(newConfig, generation = state.generation + 1L)
+    }
+
+    @Synchronized
+    internal fun <T> withStreamConfig(block: (MkcCodecStreamConfig) -> T): T {
+        val current = state
+        return block(
+            MkcCodecStreamConfig(
+                generation = current.generation,
+                maxFrameSize = current.maxFrameSize,
+            ),
+        )
+    }
+
+    private fun createState(config: MkcFramerConfig, generation: Long): ConfigState {
         config.validate().getOrElse {
             throw MkcCodecException.InvalidConfiguration(it.message ?: "Invalid MMA codec configuration")
         }
+
+        val headerSize = config.headerLength.toInt()
         val max = headerSize.toLong() + config.maxMessageLength.toLong()
         if (max > Int.MAX_VALUE) {
             throw MkcCodecException.InvalidConfiguration("headerLength + maxMessageLength exceeds Int.MAX_VALUE")
         }
-        maxFrameSize = max.toInt()
+
+        return ConfigState(
+            config = config,
+            headerSize = headerSize,
+            maxFrameSize = max.toInt(),
+            generation = generation,
+        )
     }
 
+    @Synchronized
     fun encodeRequest(request: Request): ByteArray {
         val frameSize = requestFrameSize(request)
         val output = ByteBuffer.allocate(frameSize)
@@ -34,6 +75,7 @@ class MkcCodec(
         return output.array()
     }
 
+    @Synchronized
     fun encodeRequest(request: Request, destination: ByteBuffer): Int {
         val optionsLength = encodedOptionsLength(request.options, request.headers.reqId)
         val routeLength = request.route.size
@@ -64,6 +106,7 @@ class MkcCodec(
         return frameLength
     }
 
+    @Synchronized
     fun encodeResponse(response: Response): ByteArray {
         val frameSize = responseFrameSize(response)
         val output = ByteBuffer.allocate(frameSize)
@@ -71,11 +114,19 @@ class MkcCodec(
         return output.array()
     }
 
+    @Synchronized
     fun encodeResponse(response: Response, destination: ByteBuffer): Int {
         val optionsLength = encodedOptionsLength(response.options, response.headers.reqId)
+        val routeLength = response.route.size
+        if (routeLength > UByte.MAX_VALUE.toInt()) {
+            throw MkcCodecException.InvalidFrame(
+                "Response route is longer than 255 bytes",
+                response.headers.reqId,
+            )
+        }
         val bodyLength = checkedBodyLength(
             payloadLength = response.payload.size.toLong(),
-            routeLength = 0L,
+            routeLength = routeLength.toLong(),
             optionsLength = optionsLength.toLong(),
             reqId = response.headers.reqId,
         )
@@ -85,14 +136,20 @@ class MkcCodec(
             destination = target,
             opcode = response.headers.opcode.wireValue,
             version = response.headers.version,
-            routeLength = 0u,
+            routeLength = routeLength.toUByte(),
             optionsCount = response.options.size,
             optionsLength = optionsLength,
             payloadLength = response.payload.size,
             reqId = response.headers.reqId,
         )
         target.position(headerSize)
-        writeResponseBody(target, response.options, response.payload, response.headers.reqId)
+        writeResponseBody(
+            target,
+            response.route,
+            response.options,
+            response.payload,
+            response.headers.reqId,
+        )
         destination.position(destination.position() + frameLength)
         return frameLength
     }
@@ -113,9 +170,15 @@ class MkcCodec(
 
     private fun responseFrameSize(response: Response): Int {
         val optionsLength = encodedOptionsLength(response.options, response.headers.reqId)
+        if (response.route.size > UByte.MAX_VALUE.toInt()) {
+            throw MkcCodecException.InvalidFrame(
+                "Response route is longer than 255 bytes",
+                response.headers.reqId,
+            )
+        }
         val bodyLength = checkedBodyLength(
             response.payload.size.toLong(),
-            0L,
+            response.route.size.toLong(),
             optionsLength.toLong(),
             response.headers.reqId,
         )
@@ -132,10 +195,12 @@ class MkcCodec(
         return destination.slice().order(ByteOrder.BIG_ENDIAN)
     }
 
+    @Synchronized
     fun decodeRequest(source: ByteBuffer): Request? {
         val start = source.position()
         val header = readHeader(source) ?: return null
         val requestOpcode = header.requireRequestOpcode()
+        validateOptionsHeader(header)
         val bodyLength = checkedBodyLength(
             payloadLength = header.payloadLength.toLong(),
             routeLength = header.routeLength.toLong(),
@@ -185,21 +250,16 @@ class MkcCodec(
         )
     }
 
+    @Synchronized
     fun decodeResponse(source: ByteBuffer): Response? {
         val start = source.position()
         val header = readHeader(source) ?: return null
         val responseOpcode = header.requireResponseOpcode()
-
-        if (header.routeLength != 0.toUByte()) {
-            throw MkcCodecException.InvalidFrame(
-                "Response routeLength must be zero",
-                header.reqId,
-            )
-        }
+        validateOptionsHeader(header)
 
         val bodyLength = checkedBodyLength(
             payloadLength = header.payloadLength.toLong(),
-            routeLength = 0L,
+            routeLength = header.routeLength.toLong(),
             optionsLength = header.optionsLength.toLong(),
             reqId = header.reqId,
         )
@@ -207,21 +267,33 @@ class MkcCodec(
         if (source.remaining() < frameLength) return null
 
         var cursor = start + headerSize
+        var route = EMPTY_BYTES
         var payload = EMPTY_BYTES
         var options: List<MkcOption> = emptyList()
 
         for (order in 1..3) {
             when (order.toUByte()) {
+                config.porConfig.routeOrder -> {
+                    val sectionLength = header.routeLength.toInt()
+                    route = copyRange(source, cursor, sectionLength)
+                    cursor += sectionLength
+                }
                 config.porConfig.optionsOrder -> {
                     val sectionLength = header.optionsLength.toIntChecked("options length", header.reqId)
-                    options = decodeOptions(source, cursor, sectionLength, header.optionsCount.toInt(), header.reqId)
+                    options = decodeOptions(
+                        source,
+                        cursor,
+                        sectionLength,
+                        header.optionsCount.toInt(),
+                        header.reqId,
+                    )
                     cursor += sectionLength
                 }
                 config.porConfig.payloadOrder -> {
-                    payload = copyRange(source, cursor, header.payloadLength.toIntChecked("payload length", header.reqId))
-                    cursor += payload.size
+                    val sectionLength = header.payloadLength.toIntChecked("payload length", header.reqId)
+                    payload = copyRange(source, cursor, sectionLength)
+                    cursor += sectionLength
                 }
-                config.porConfig.routeOrder -> Unit
             }
         }
 
@@ -234,28 +306,61 @@ class MkcCodec(
             ),
             payload = payload,
             options = options,
+            route = route,
         )
     }
 
+    @Synchronized
     fun decodeRequests(source: ByteBuffer): List<Request> {
         val result = ArrayList<Request>()
         while (true) result.add(decodeRequest(source) ?: break)
         return result
     }
 
+    @Synchronized
     fun decodeResponses(source: ByteBuffer): List<Response> {
         val result = ArrayList<Response>()
         while (true) result.add(decodeResponse(source) ?: break)
         return result
     }
 
+    @Synchronized
     fun newRequestStreamDecoder(initialCapacity: Int = DEFAULT_STREAM_BUFFER_SIZE) =
-        MkcRequestStreamDecoder(this, initialCapacity, maxFrameSize)
+        MkcRequestStreamDecoder(
+            codec = this,
+            initialCapacity = initialCapacity,
+            initialConfig = MkcCodecStreamConfig(state.generation, state.maxFrameSize),
+        )
 
+    @Synchronized
     fun newResponseStreamDecoder(initialCapacity: Int = DEFAULT_STREAM_BUFFER_SIZE) =
-        MkcResponseStreamDecoder(this, initialCapacity, maxFrameSize)
+        MkcResponseStreamDecoder(
+            codec = this,
+            initialCapacity = initialCapacity,
+            initialConfig = MkcCodecStreamConfig(state.generation, state.maxFrameSize),
+        )
 
     internal fun maxFrameSize(): Int = maxFrameSize
+
+    private fun validateOptionsHeader(header: ParsedHeader) {
+        val count = header.optionsCount.toInt()
+        val length = header.optionsLength
+
+        if (count == 0 && length != 0u) {
+            throw MkcCodecException.InvalidFrame(
+                "Options count is zero but options length is not zero",
+                header.reqId,
+            )
+        }
+
+        val minimumLength = count * MIN_OPTION_ENTRY_SIZE
+        if (count != 0 && length < minimumLength.toUInt()) {
+            throw MkcCodecException.InvalidFrame(
+                "Options section is too short for options_count",
+                header.reqId,
+            )
+        }
+    }
 
     private fun checkedBodyLength(
         payloadLength: Long,
@@ -334,15 +439,16 @@ class MkcCodec(
 
     private fun writeResponseBody(
         destination: ByteBuffer,
+        route: ByteArray,
         options: List<MkcOption>,
         payload: ByteArray,
         reqId: UInt,
     ) {
         for (order in 1..3) {
             when (order.toUByte()) {
+                config.porConfig.routeOrder -> destination.put(route)
                 config.porConfig.optionsOrder -> writeOptions(destination, options, reqId)
                 config.porConfig.payloadOrder -> destination.put(payload)
-                config.porConfig.routeOrder -> Unit
             }
         }
     }
@@ -363,7 +469,7 @@ class MkcCodec(
                 throw MkcCodecException.InvalidFrame("Option key or value is longer than 65535 bytes", reqId)
             }
             totalLength += OPTION_LENGTH_PREFIX_SIZE.toLong() +
-                option.key.size.toLong() + option.value.size.toLong()
+                    option.key.size.toLong() + option.value.size.toLong()
             if (totalLength > UInt.MAX_VALUE.toLong() || totalLength > Int.MAX_VALUE) {
                 throw MkcCodecException.MessageTooLarge(totalLength, reqId)
             }
@@ -405,7 +511,7 @@ class MkcCodec(
             return emptyList()
         }
 
-        if (length < count * OPTION_LENGTH_PREFIX_SIZE) {
+        if (length < count * MIN_OPTION_ENTRY_SIZE) {
             throw MkcCodecException.InvalidFrame("Invalid options format", reqId)
         }
 
@@ -519,66 +625,110 @@ class MkcCodec(
         return toInt()
     }
 
-    private companion object {
+    companion object {
         const val OPTION_LENGTH_PREFIX_SIZE = 4
+        const val MIN_OPTION_ENTRY_SIZE = OPTION_LENGTH_PREFIX_SIZE + 2
         const val DEFAULT_STREAM_BUFFER_SIZE = 8 * 1024
         val EMPTY_BYTES = ByteArray(0)
     }
 }
 
-/** Incremental decoder for server-to-client response frames. */
+internal data class MkcCodecStreamConfig(
+    val generation: Long,
+    val maxFrameSize: Int,
+)
+
 class MkcResponseStreamDecoder internal constructor(
-    codec: MkcCodec,
+    private val codec: MkcCodec,
     initialCapacity: Int,
-    maxFrameSize: Int,
+    initialConfig: MkcCodecStreamConfig,
 ) {
+    private var configGeneration = initialConfig.generation
+
     private val stream = MkcIncrementalStreamDecoder<Response>(
         initialCapacity = initialCapacity,
-        maxCapacity = maxFrameSize,
+        maxCapacity = initialConfig.maxFrameSize,
         decodeOne = codec::decodeResponse,
     )
 
-    fun feed(input: ByteBuffer): List<Response> = stream.feed(input)
+    @Synchronized
+    fun feed(input: ByteBuffer): List<Response> = withCurrentConfig { stream.feed(input) }
+
+    @Synchronized
     fun feed(input: ByteArray): List<Response> = feed(ByteBuffer.wrap(input))
-    fun feed(input: ByteBuffer, emit: (Response) -> Unit) = stream.feed(input, emit)
-    fun reset() = stream.reset()
-    val bufferedBytes: Int get() = stream.bufferedBytes
+
+    @Synchronized
+    fun feed(input: ByteBuffer, emit: (Response) -> Unit) =
+        withCurrentConfig { stream.feed(input, emit) }
+
+    @Synchronized
+    fun reset() = withCurrentConfig { stream.reset() }
+
+    val bufferedBytes: Int
+        @Synchronized get() = stream.bufferedBytes
+
+    private fun <T> withCurrentConfig(block: () -> T): T = codec.withStreamConfig { current ->
+        if (current.generation != configGeneration) {
+            stream.reconfigure(current.maxFrameSize)
+            configGeneration = current.generation
+        }
+        block()
+    }
 }
 
-/** Incremental decoder for client-to-server request frames. */
 class MkcRequestStreamDecoder internal constructor(
-    codec: MkcCodec,
+    private val codec: MkcCodec,
     initialCapacity: Int,
-    maxFrameSize: Int,
+    initialConfig: MkcCodecStreamConfig,
 ) {
+    private var configGeneration = initialConfig.generation
+
     private val stream = MkcIncrementalStreamDecoder<Request>(
         initialCapacity = initialCapacity,
-        maxCapacity = maxFrameSize,
+        maxCapacity = initialConfig.maxFrameSize,
         decodeOne = codec::decodeRequest,
     )
 
-    fun feed(input: ByteBuffer): List<Request> = stream.feed(input)
+    @Synchronized
+    fun feed(input: ByteBuffer): List<Request> = withCurrentConfig { stream.feed(input) }
+
+    @Synchronized
     fun feed(input: ByteArray): List<Request> = feed(ByteBuffer.wrap(input))
-    fun feed(input: ByteBuffer, emit: (Request) -> Unit) = stream.feed(input, emit)
-    fun reset() = stream.reset()
-    val bufferedBytes: Int get() = stream.bufferedBytes
+
+    @Synchronized
+    fun feed(input: ByteBuffer, emit: (Request) -> Unit) =
+        withCurrentConfig { stream.feed(input, emit) }
+
+    @Synchronized
+    fun reset() = withCurrentConfig { stream.reset() }
+
+    val bufferedBytes: Int
+        @Synchronized get() = stream.bufferedBytes
+
+    private fun <T> withCurrentConfig(block: () -> T): T = codec.withStreamConfig { current ->
+        if (current.generation != configGeneration) {
+            stream.reconfigure(current.maxFrameSize)
+            configGeneration = current.generation
+        }
+        block()
+    }
 }
 
-/**
- * Bounded growable accumulator. It accepts arbitrary TCP chunks, retains an
- * incomplete final frame, and emits every complete frame in the input.
- */
 private class MkcIncrementalStreamDecoder<T>(
     initialCapacity: Int,
-    private val maxCapacity: Int,
+    maxCapacity: Int,
     private val decodeOne: (ByteBuffer) -> T?,
 ) {
+    private val initialCapacity = initialCapacity.also {
+        require(it > 0) { "initialCapacity must be positive" }
+    }
+    private var maxCapacity: Int = maxCapacity.also {
+        require(it > 0) { "maxCapacity must be positive" }
+    }
     private var buffer: ByteBuffer
 
     init {
-        require(maxCapacity > 0) { "maxCapacity must be positive" }
-        require(initialCapacity > 0) { "initialCapacity must be positive" }
-        buffer = ByteBuffer.allocate(initialCapacity.coerceAtMost(maxCapacity))
+        buffer = ByteBuffer.allocate(this.initialCapacity.coerceAtMost(this.maxCapacity))
     }
 
     val bufferedBytes: Int get() = buffer.position()
@@ -610,6 +760,12 @@ private class MkcIncrementalStreamDecoder<T>(
 
     fun reset() {
         buffer.clear()
+    }
+
+    fun reconfigure(newMaxCapacity: Int) {
+        require(newMaxCapacity > 0) { "maxCapacity must be positive" }
+        maxCapacity = newMaxCapacity
+        buffer = ByteBuffer.allocate(initialCapacity.coerceAtMost(maxCapacity))
     }
 
     private fun drain(emit: (T) -> Unit) {

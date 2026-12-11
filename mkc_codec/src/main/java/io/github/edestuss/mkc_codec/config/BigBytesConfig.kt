@@ -1,9 +1,9 @@
 package io.github.edestuss.mkc_codec.config
 
 data class BigBytesConfig(
-    val reqIdOrder: UByte = 1u,
-    val optionsLengthOrder: UByte = 2u,
-    val payloadLengthOrder: UByte = 3u,
+    val reqIdOrder: UByte = 3u,
+    val optionsLengthOrder: UByte = 1u,
+    val payloadLengthOrder: UByte = 2u,
 ) {
     fun validate(): Result<Unit> {
         val orders = listOf(reqIdOrder, optionsLengthOrder, payloadLengthOrder)
