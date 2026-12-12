@@ -144,12 +144,7 @@ class MkcEngine(
             if (!request.route.contentEquals(ReservedRoutes.ChannelConnect.displayName().toByteArray()) || request.headers.opcode != RequestOpcode.ChannelConnect) {
                 Result.failure<Response>(IllegalArgumentException("Request doesn't match channel connect requirements"))
             }
-            val foundConn: ChannelConnection? = channelConnections.firstOrNull {
-                        it.targetAddress == InetSocketAddress(host, port) &&
-                        (proxy == null || it.proxy == proxy) && it.socket.isConnected && !it.socket.isClosed
-            }
-            val connection: ChannelConnection =
-                (foundConn ?: openSocket(host, port, ConnectionMode.Channel, proxy).getOrThrow()) as ChannelConnection
+            val connection: ChannelConnection = openSocket(host, port, ConnectionMode.Channel, proxy).getOrThrow() as ChannelConnection
 
             val response = connection.connect(request).getOrElse {
                 return@withContext Result.failure(TimeoutException("Response waiting timeout"))
@@ -159,6 +154,25 @@ class MkcEngine(
                 Result.success(response)
             } else {
                 Result.failure(IOException("Cannot connect to channel: ${response.payload.contentToString()}"))
+            }
+        }
+    }
+
+    suspend fun sendToChannel(host: String, port: Int, request: Request, proxy: Proxy? = null): Result<Unit> {
+        return withContext(Dispatchers.IO) {
+            if (request.headers.opcode != RequestOpcode.ChannelMessage) {
+                Result.failure<Response>(IllegalArgumentException("Request opcode must be ChannelMessage"))
+            }
+            val connection: ChannelConnection? = channelConnections.firstOrNull {
+                it.targetAddress == InetSocketAddress(host, port) &&
+                        (proxy == null || it.proxy == proxy) && it.socket.isConnected && !it.socket.isClosed
+            }
+
+            if (connection == null) {
+                Result.failure<Unit>(NoSuchElementException("Cannot find channel socket"))
+            } else {
+                connection.write(request)
+                Result.success(Unit)
             }
         }
     }
