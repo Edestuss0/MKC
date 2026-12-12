@@ -16,8 +16,9 @@ class MkcEngineTest {
     fun test() = runBlocking {
         val engine = MkcEngine(
             MkcConfig(
-                requestTimeout = 5000,
-                socketConnectTimeout = 5000,
+                requestTimeout = 5000u,
+                socketConnectTimeout = 5000u,
+                channelConnectTimeout = 5000u,
                 framerConfig = MkcFramerConfig()
             )
         )
@@ -28,6 +29,11 @@ class MkcEngineTest {
             route = "TEST".toByteArray(),
             payload = "Pdsggsd".toByteArray(),
         )
+        var foo = 0
+        engine.registerChannelCallback("CONNECT") { response ->
+            println("res1: ${response.toString()}");
+            foo = 1
+        }
 
         val response = engine.once("127.0.0.1", 8080, request)
         print(response)
@@ -42,7 +48,9 @@ class MkcEngineTest {
         val channel_response = engine.registerChannel("127.0.0.1", 8080, channel_request)
         println("Channel result: $channel_response")
         println("Channel error: ${channel_response.exceptionOrNull()?.stackTraceToString()}")
+        delay(1000.milliseconds)
 
+        assert(foo == 1)
         assert(request.payload.contentEquals(response.getOrThrow().payload))
         org.junit.Assert.assertTrue(
             "Channel registration failed: ${channel_response.exceptionOrNull()}",

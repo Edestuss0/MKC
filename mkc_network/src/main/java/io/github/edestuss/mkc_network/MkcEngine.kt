@@ -6,9 +6,10 @@ import io.github.edestuss.mkc_core.commands.request.RequestOpcode
 import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import io.github.edestuss.mkc_core.connection.ConnectionMode
-import io.github.edestuss.mkc_core.connection.canBeOnce
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
+import io.github.edestuss.mkc_network.OnceConnection
+import io.github.edestuss.mkc_network.connection.Connection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -25,33 +26,62 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
+import kotlin.collections.MutableList
 import kotlin.time.Duration.Companion.milliseconds
 
 class MkcEngine(
     val config: MkcConfig
 ) {
-    private var connections: MutableList<Connection> = mutableListOf()
+    private var onceConnections: MutableList<OnceConnection> = mutableListOf()
+    private var channelConnections: MutableList<ChannelConnection> = mutableListOf()
     private var codec: MkcCodec = MkcCodec(config.framerConfig)
+    private var channelCallbacks = ConcurrentHashMap<String, ChannelCallback>()
 
     private val job = SupervisorJob()
     private val scope = CoroutineScope(
         job + Dispatchers.IO + CoroutineName("MKCEngine")
     )
 
-    private fun openSocket(host: String, port: Int, proxy: Proxy?): Result<Connection> {
+    fun registerChannelCallback(route: String, callback: ChannelCallback): Result<Unit> {
+        val previous = channelCallbacks.putIfAbsent(route, callback)
+
+        return if (previous == null) {
+            Result.success(Unit)
+        } else {
+            Result.failure(
+                IllegalArgumentException(
+                    "Callback for route '$route' already exists"
+                )
+            )
+        }
+    }
+
+    private suspend fun channelCallback(response: Response): Result<Unit> {
+        val callback = channelCallbacks[response.route.decodeToString()] ?: return Result.failure(
+            NoSuchMethodException("No such channel callback for this route"))
+        try {
+            callback.invoke(response)
+            return Result.success(Unit)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+    }
+
+    private fun openSocket(host: String, port: Int, mode: ConnectionMode, proxy: Proxy?): Result<Connection> {
         val socket = Socket()
         val addr = InetSocketAddress(host, port)
 
         socket.tcpNoDelay = true
         socket.keepAlive = true
 
-        socket.soTimeout = config.socketConnectTimeout
+        socket.soTimeout = config.socketConnectTimeout.toInt()
 
         try {
             socket.connect(
                 addr,
-                config.socketConnectTimeout
+                config.socketConnectTimeout.toInt()
             )
         } catch (e: Exception) {
             runCatching {
@@ -59,27 +89,47 @@ class MkcEngine(
             }
             return Result.failure(e)
         }
-
-        val connection = Connection(socket, codec, config.socketAwaitTimeout, scope, if (proxy != null) proxy else config.defaultProxy, addr)
-        connections.add(connection)
-
-        return Result.success(connection)
+        if (mode == ConnectionMode.Once) {
+            val connection = OnceConnection(
+                socket,
+                codec,
+                config.socketAwaitTimeout,
+                scope,
+                if (proxy != null) proxy else config.defaultProxy,
+                addr,
+                config.requestTimeout,
+            )
+            onceConnections.add(connection)
+            return Result.success(connection)
+        } else {
+            val connection = ChannelConnection(
+                socket,
+                codec,
+                config.socketAwaitTimeout,
+                scope,
+                if (proxy != null) proxy else config.defaultProxy,
+                addr,
+                config.channelConnectTimeout,
+                onChannelCallback = { response -> channelCallback(response) },
+            )
+            channelConnections.add(connection)
+            return Result.success(connection)
+        }
     }
 
     suspend fun once(host: String, port: Int, request: Request, proxy: Proxy? = null): Result<Response> {
         return withContext(Dispatchers.IO) {
-            val foundConn: Connection? = connections.firstOrNull {
-                (it.connectionMode.canBeOnce()) &&
+            val foundConn: OnceConnection? = onceConnections.firstOrNull {
                         it.targetAddress == InetSocketAddress(host, port) &&
                         (proxy == null || it.proxy == proxy) && it.socket.isConnected && !it.socket.isClosed
             }
 
-            val connection: Connection = foundConn ?: openSocket(host, port, proxy).getOrThrow()
+            val connection: OnceConnection =
+                (foundConn ?: openSocket(host, port, ConnectionMode.Once, proxy).getOrThrow()) as OnceConnection
 
             connection.write(request)
 
-            val response: Response? = withTimeoutOrNull(config.requestTimeout.milliseconds) { connection.getResponse(request.headers.reqId) }
-            connection.changeMode(ConnectionMode.Once)
+            val response = connection.getResponse(request.headers.reqId)
 
             if (response == null) {
                 Result.failure(TimeoutException("Response waiting timeout"))
@@ -94,21 +144,21 @@ class MkcEngine(
             if (!request.route.contentEquals(ReservedRoutes.ChannelConnect.displayName().toByteArray()) || request.headers.opcode != RequestOpcode.ChannelConnect) {
                 Result.failure<Response>(IllegalArgumentException("Request doesn't match channel connect requirements"))
             }
-            val foundConn: Connection? = connections.firstOrNull {
-                (it.connectionMode == ConnectionMode.Raw) &&
+            val foundConn: ChannelConnection? = channelConnections.firstOrNull {
                         it.targetAddress == InetSocketAddress(host, port) &&
                         (proxy == null || it.proxy == proxy) && it.socket.isConnected && !it.socket.isClosed
             }
-            val connection: Connection = foundConn ?: openSocket(host, port, proxy).getOrThrow()
-            connection.write(request)
+            val connection: ChannelConnection =
+                (foundConn ?: openSocket(host, port, ConnectionMode.Channel, proxy).getOrThrow()) as ChannelConnection
 
-            val response: Response? = withTimeoutOrNull(config.requestTimeout.milliseconds) {connection.getResponse(request.headers.reqId)}
-            if (response == null) {
-                Result.failure(TimeoutException("Response waiting timeout"))
-            } else if (response.headers.opcode == ResponseOpcode.ChannelConnected) {
+            val response = connection.connect(request).getOrElse {
+                return@withContext Result.failure(TimeoutException("Response waiting timeout"))
+            }
+
+            if (response.headers.opcode == ResponseOpcode.ChannelConnected) {
                 Result.success(response)
             } else {
-                Result.failure(IOException("Cannot connect to channel: ${response.payload}"))
+                Result.failure(IOException("Cannot connect to channel: ${response.payload.contentToString()}"))
             }
         }
     }
