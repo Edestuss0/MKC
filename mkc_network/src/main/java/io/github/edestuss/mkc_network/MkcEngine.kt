@@ -5,37 +5,31 @@ import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.request.RequestOpcode
 import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
-import io.github.edestuss.mkc_core.connection.ConnectionMode
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
-import io.github.edestuss.mkc_network.OnceConnection
-import io.github.edestuss.mkc_network.connection.Connection
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.net.SocketAddress
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeoutException
-import kotlin.collections.MutableList
-import kotlin.time.Duration.Companion.milliseconds
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+private enum class EngineState {
+    Running, Closing, Closed
+}
 
 class MkcEngine(
     val config: MkcConfig
-) {
+) : AutoCloseable {
     private var onceConnections: MutableList<OnceConnection> = mutableListOf()
-    private var channelConnections: MutableList<ChannelConnection> = mutableListOf()
+    private var channelConnections = ConcurrentHashMap<Int, ChannelConnection>()
     private var codec: MkcCodec = MkcCodec(config.framerConfig)
     private var channelCallbacks = ConcurrentHashMap<String, ChannelCallback>()
 
@@ -43,8 +37,13 @@ class MkcEngine(
     private val scope = CoroutineScope(
         job + Dispatchers.IO + CoroutineName("MKCEngine")
     )
+    private val channelCounter = AtomicInteger(1)
+    private val engineState = AtomicReference(EngineState.Running)
 
     fun registerChannelCallback(route: String, callback: ChannelCallback): Result<Unit> {
+        if (engineState.get() != EngineState.Running) {
+            return Result.failure(IllegalStateException("Engine isn't running"))
+        }
         val previous = channelCallbacks.putIfAbsent(route, callback)
 
         return if (previous == null) {
@@ -59,6 +58,9 @@ class MkcEngine(
     }
 
     private suspend fun channelCallback(response: Response): Result<Unit> {
+        if (engineState.get() != EngineState.Running) {
+            return Result.failure(IllegalStateException("Engine isn't running"))
+        }
         val callback = channelCallbacks[response.route.decodeToString()] ?: return Result.failure(
             NoSuchMethodException("No such channel callback for this route"))
         try {
@@ -69,14 +71,23 @@ class MkcEngine(
         }
     }
 
-    private fun openSocket(host: String, port: Int, mode: ConnectionMode, proxy: Proxy?): Result<Connection> {
-        val socket = Socket()
+    private fun openOnceSocket(host: String, port: Int, proxy: Proxy?): Result<OnceConnection> {
+        if (engineState.get() != EngineState.Running) {
+            return Result.failure(IllegalStateException("Engine isn't running"))
+        }
+        val effectiveProxy = proxy ?: config.defaultProxy
+
+        val socket = if (effectiveProxy != null) {
+            Socket(effectiveProxy)
+        } else {
+            Socket()
+        }
         val addr = InetSocketAddress(host, port)
 
         socket.tcpNoDelay = true
         socket.keepAlive = true
 
-        socket.soTimeout = config.socketConnectTimeout.toInt()
+        socket.soTimeout = 0
 
         try {
             socket.connect(
@@ -89,91 +100,150 @@ class MkcEngine(
             }
             return Result.failure(e)
         }
-        if (mode == ConnectionMode.Once) {
-            val connection = OnceConnection(
-                socket,
-                codec,
-                config.socketAwaitTimeout,
-                scope,
-                if (proxy != null) proxy else config.defaultProxy,
-                addr,
-                config.requestTimeout,
-            )
-            onceConnections.add(connection)
-            return Result.success(connection)
-        } else {
-            val connection = ChannelConnection(
-                socket,
-                codec,
-                config.socketAwaitTimeout,
-                scope,
-                if (proxy != null) proxy else config.defaultProxy,
-                addr,
-                config.channelConnectTimeout,
-                onChannelCallback = { response -> channelCallback(response) },
-            )
-            channelConnections.add(connection)
-            return Result.success(connection)
-        }
+
+        val connection = OnceConnection(
+            socket,
+            codec,
+            config.socketAwaitTimeout,
+            scope,
+            proxy ?: config.defaultProxy,
+            addr,
+            { onceConnections.remove(it) },
+            config.requestTimeout,
+        )
+        onceConnections.add(connection)
+        return Result.success(connection)
     }
 
     suspend fun once(host: String, port: Int, request: Request, proxy: Proxy? = null): Result<Response> {
         return withContext(Dispatchers.IO) {
+            if (engineState.get() != EngineState.Running) {
+                return@withContext Result.failure(IllegalStateException("Engine isn't running"))
+            }
+            if (request.headers.opcode != RequestOpcode.Once) {
+                return@withContext Result.failure(IllegalArgumentException("Request opcode must be Once"))
+            }
             val foundConn: OnceConnection? = onceConnections.firstOrNull {
                         it.targetAddress == InetSocketAddress(host, port) &&
                         (proxy == null || it.proxy == proxy) && it.socket.isConnected && !it.socket.isClosed
             }
 
             val connection: OnceConnection =
-                (foundConn ?: openSocket(host, port, ConnectionMode.Once, proxy).getOrThrow()) as OnceConnection
+                (foundConn ?: openOnceSocket(
+                    host,
+                    port,
+                    proxy
+                ).getOrElse { return@withContext Result.failure(it) })
 
-            connection.write(request)
-
-            val response = connection.getResponse(request.headers.reqId)
-
-            if (response == null) {
-                Result.failure(TimeoutException("Response waiting timeout"))
-            } else {
-                Result.success(response)
+            val response = connection.request(request).onFailure {
+                connection.close()
+                onceConnections.remove(connection)
             }
+            return@withContext response
         }
     }
 
-    suspend fun registerChannel(host: String, port: Int, request: Request, proxy: Proxy? = null): Result<Response> {
+    suspend fun registerChannel(
+        host: String,
+        port: Int,
+        request: Request,
+        proxy: Proxy? = null
+    ): Result<Pair<Response, Int>> {
         return withContext(Dispatchers.IO) {
-            if (!request.route.contentEquals(ReservedRoutes.ChannelConnect.displayName().toByteArray()) || request.headers.opcode != RequestOpcode.ChannelConnect) {
-                Result.failure<Response>(IllegalArgumentException("Request doesn't match channel connect requirements"))
+            if (engineState.get() != EngineState.Running) {
+                return@withContext Result.failure(IllegalStateException("Engine isn't running"))
             }
-            val connection: ChannelConnection = openSocket(host, port, ConnectionMode.Channel, proxy).getOrThrow() as ChannelConnection
+            if (!request.route.contentEquals(ReservedRoutes.ChannelConnect.displayName().toByteArray()) || request.headers.opcode != RequestOpcode.ChannelConnect) {
+                return@withContext Result.failure(IllegalArgumentException("Request doesn't match channel connect requirements"))
+            }
+            val effectiveProxy = proxy ?: config.defaultProxy
+
+            val socket = if (effectiveProxy != null) {
+                Socket(effectiveProxy)
+            } else {
+                Socket()
+            }
+            val addr = InetSocketAddress(host, port)
+
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+
+            socket.soTimeout = 0
+
+            try {
+                socket.connect(
+                    addr,
+                    config.socketConnectTimeout.toInt()
+                )
+            } catch (e: Exception) {
+                runCatching {
+                    socket.close()
+                }
+                return@withContext Result.failure(e)
+            }
+
+            val id = channelCounter.incrementAndGet()
+            val connection = ChannelConnection(
+                socket,
+                codec,
+                config.channelSocketAwaitTimeout,
+                scope,
+                proxy ?: config.defaultProxy,
+                addr,
+                { channelConnections.remove(it.id, it) },
+                config.channelConnectTimeout,
+                onChannelCallback = { response -> channelCallback(response) },
+                id
+            )
 
             val response = connection.connect(request).getOrElse {
-                return@withContext Result.failure(TimeoutException("Response waiting timeout"))
+                connection.close()
+                channelConnections.remove(connection.id)
+                return@withContext Result.failure(it)
             }
 
             if (response.headers.opcode == ResponseOpcode.ChannelConnected) {
-                Result.success(response)
+                channelConnections.put(id, connection)
+                return@withContext Result.success(response to connection.id)
             } else {
-                Result.failure(IOException("Cannot connect to channel: ${response.payload.contentToString()}"))
+                connection.close()
+                channelConnections.remove(connection.id)
+                return@withContext Result.failure(IOException("Cannot connect to channel: ${response.payload.contentToString()}"))
             }
         }
     }
 
-    suspend fun sendToChannel(host: String, port: Int, request: Request, proxy: Proxy? = null): Result<Unit> {
+    suspend fun sendToChannel(request: Request, id: Int): Result<Unit> {
         return withContext(Dispatchers.IO) {
+            if (engineState.get() != EngineState.Running) {
+                return@withContext Result.failure(IllegalStateException("Engine isn't running"))
+            }
             if (request.headers.opcode != RequestOpcode.ChannelMessage) {
-                Result.failure<Response>(IllegalArgumentException("Request opcode must be ChannelMessage"))
+                return@withContext Result.failure(IllegalArgumentException("Request opcode must be ChannelMessage"))
             }
-            val connection: ChannelConnection? = channelConnections.firstOrNull {
-                it.targetAddress == InetSocketAddress(host, port) &&
-                        (proxy == null || it.proxy == proxy) && it.socket.isConnected && !it.socket.isClosed
-            }
+            val connection = channelConnections[id]
 
             if (connection == null) {
-                Result.failure<Unit>(NoSuchElementException("Cannot find channel socket"))
+                return@withContext Result.failure(NoSuchElementException("Cannot find channel socket"))
             } else {
-                connection.write(request)
-                Result.success(Unit)
+                connection.send(request).onFailure {
+                    return@withContext Result.failure(it)
+                }
+                return@withContext Result.success(Unit)
             }
         }
+    }
+
+    override fun close() {
+        if (!engineState.compareAndSet(EngineState.Running, EngineState.Closing)) {
+            return
+        }
+        channelConnections.forEach { it.value.close() }
+        onceConnections.forEach { it.close() }
+        onceConnections.clear()
+        channelConnections.clear()
+        job.cancel()
+        scope.cancel()
+        engineState.set(EngineState.Closed)
     }
 }

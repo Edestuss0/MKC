@@ -1,18 +1,15 @@
 package io.github.edestuss.mkc_network
 
 import io.github.edestuss.mkc_codec.MkcCodec
-import io.github.edestuss.mkc_codec.MkcFramerConfig
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.request.RequestOpcode
 import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
-import io.github.edestuss.mkc_core.connection.ConnectionMode
 import io.github.edestuss.mkc_network.connection.Connection
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetSocketAddress
@@ -21,7 +18,13 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration.Companion.milliseconds
+
+private enum class ConnectionState {
+    Created, Connecting, Connected, Closing, Closed
+}
 
 class ChannelConnection(
     socket: Socket,
@@ -30,8 +33,10 @@ class ChannelConnection(
     scope: CoroutineScope,
     proxy: Proxy?,
     targetAddress: InetSocketAddress,
+    val onClose: (ChannelConnection) -> Unit,
     val connectTimeout: UInt,
-    val onChannelCallback: suspend (response: Response) -> Result<Unit>
+    val onChannelCallback: suspend (response: Response) -> Result<Unit>,
+    val id: Int,
 ) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress) {
     var responses = ConcurrentHashMap<UInt, CompletableDeferred<Response>>()
     private val responseDecoder = codec.newResponseStreamDecoder()
@@ -39,22 +44,27 @@ class ChannelConnection(
     private var readerJob: Job? = null
     private var reservedResponses = mutableListOf<Response>()
 
+    @OptIn(ExperimentalAtomicApi::class)
+    private val connectionState = AtomicReference(ConnectionState.Created)
+
     init {
         initCancelJob()
     }
 
-    private fun initReader() {
+    @OptIn(ExperimentalAtomicApi::class)
+    private fun initReader(): Result<Unit> {
+        socket.soTimeout = 0
         readerJob = scope.launch(Dispatchers.IO) {
             for (response in reservedResponses) {
                 if (response.headers.opcode == ResponseOpcode.ChannelMessage) {
-                    println("res2: ${response.route.decodeToString()}")
-                    println("res2: ${response.payload.decodeToString()}")
-                    onChannelCallback.invoke(response)
+                    scope.launch {
+                        onChannelCallback.invoke(response).onFailure { it.printStackTrace() }
+                    }
                 }
             }
             try {
                 val readBuffer = ByteBuffer.wrap(buffer)
-                while (socket.isConnected && !socket.isClosed) {
+                while (socket.isConnected && !socket.isClosed && connectionState.load() == ConnectionState.Connected) {
                     val count = input.read(buffer)
                     if (count == -1) break
                     if (count == 0) continue
@@ -66,9 +76,12 @@ class ChannelConnection(
                     val decodedResponses = responseDecoder.feed(readBuffer)
 
                     for (response in decodedResponses) {
-                        println("res2: ${response.route.decodeToString()}")
-                        println("res2: ${response.payload.decodeToString()}")
-                        onChannelCallback.invoke(response)
+                        if (response.headers.opcode == ResponseOpcode.ChannelMessage) {
+                            scope.launch {
+                                onChannelCallback.invoke(response)
+                                    .onFailure { it.printStackTrace() }
+                            }
+                        }
                     }
 
                 }
@@ -80,13 +93,26 @@ class ChannelConnection(
                 close()
             }
         }
+        return Result.success(Unit)
     }
 
+    @OptIn(ExperimentalAtomicApi::class)
     suspend fun connect(request: Request): Result<Response> {
+        if (connectionState.load() != ConnectionState.Created) {
+            return Result.failure(IllegalStateException("You cannot connect more than 1 time"))
+        }
         if (request.headers.opcode != RequestOpcode.ChannelConnect) {
             return Result.failure(IllegalArgumentException("Invalid opcode"))
         }
-        write(request)
+        if (!connectionState.compareAndSet(ConnectionState.Created, ConnectionState.Connecting)) {
+            close()
+            return Result.failure(IllegalStateException("Connection state isn't Created"))
+        }
+        write(request).onFailure {
+            close()
+            return Result.failure(it)
+        }
+        socket.soTimeout = connectTimeout.toInt()
         val result: Response? = withTimeoutOrNull(connectTimeout.toLong().milliseconds) {
             try {
                 val readBuffer = ByteBuffer.wrap(buffer)
@@ -102,7 +128,7 @@ class ChannelConnection(
                     val responses = responseDecoder.feed(readBuffer)
                     var needed: Response? = null
                     for (response in responses) {
-                        if (response.headers.opcode == ResponseOpcode.ChannelConnected) {
+                        if (response.headers.reqId == request.headers.reqId && response.headers.opcode == ResponseOpcode.ChannelConnected) {
                             needed = response
                         } else {
                             reservedResponses.add(response)
@@ -121,14 +147,33 @@ class ChannelConnection(
             return@withTimeoutOrNull null
         }
         if (result == null) {
+            close()
             return Result.failure(TimeoutException("Channel connect timeout"))
         } else {
-            initReader()
+            initReader().onFailure { close(); return Result.failure(it) }
+            if (!connectionState.compareAndSet(
+                    ConnectionState.Connecting,
+                    ConnectionState.Connected
+                )
+            ) {
+                close()
+                return Result.failure(IllegalStateException("Connection state isn't Connecting"))
+            }
             return Result.success(result)
         }
     }
 
+    @OptIn(ExperimentalAtomicApi::class)
+    fun send(request: Request): Result<Unit> {
+        if (connectionState.load() != ConnectionState.Connected) {
+            return Result.failure(IllegalStateException("Channel must be connected"))
+        }
+        return write(request)
+    }
+
+    @OptIn(ExperimentalAtomicApi::class)
     override fun close() {
+        connectionState.store(ConnectionState.Closing)
         cancelJob?.cancel()
         readerJob?.cancel()
         if (!socket.isClosed) {
@@ -136,5 +181,7 @@ class ChannelConnection(
         }
         responses.values.forEach { it.cancel() }
         responses.clear()
+        connectionState.store(ConnectionState.Closed)
+        onClose(this)
     }
 }

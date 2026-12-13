@@ -32,11 +32,11 @@ class MkcEngineTest {
         var connect = false
         var send = false
         engine.registerChannelCallback("CONNECT") { response ->
-            println("res1: ${response.toString()}");
+            println("res1: ${response.payload.decodeToString()}");
             connect = true
         }
         engine.registerChannelCallback("SEND") { response ->
-            println("res3: ${response.toString()}");
+            println("res3: ${response.payload.decodeToString()}");
             send = true
         }
 
@@ -58,8 +58,8 @@ class MkcEngineTest {
             route = "SEND".toByteArray(),
             payload = "Pdsggsd".toByteArray(),
         )
-        engine.sendToChannel("127.0.0.1", 8080, send_request)
-        println("Channel result: $channel_response")
+        engine.sendToChannel(send_request, channel_response.getOrThrow().second)
+        println("Channel result: ${channel_response.getOrNull()?.first}")
         println("Channel error: ${channel_response.exceptionOrNull()?.stackTraceToString()}")
         delay(1000.milliseconds)
 

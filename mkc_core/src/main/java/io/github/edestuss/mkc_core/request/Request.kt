@@ -6,7 +6,7 @@ import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-class Request(
+data class Request(
     val headers: RequestHeaders,
     val payload: ByteArray,
     val route: ByteArray,
