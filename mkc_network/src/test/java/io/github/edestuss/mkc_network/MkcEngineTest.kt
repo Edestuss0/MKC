@@ -24,7 +24,6 @@ class MkcEngineTest {
         )
         val request = Request.create(
             RequestOpcode.Once,
-            version = 2u,
             reqId = 2u,
             route = "TEST".toByteArray(),
             payload = "Pdsggsd".toByteArray(),
@@ -45,7 +44,6 @@ class MkcEngineTest {
 
         val channel_request = Request.create(
             RequestOpcode.ChannelConnect,
-            version = 2u,
             reqId = 3u,
             route = ReservedRoutes.ChannelConnect.displayName().toByteArray(),
             payload = "Pdsggsd".toByteArray(),
@@ -53,7 +51,6 @@ class MkcEngineTest {
         val channel_response = engine.registerChannel("127.0.0.1", 8080, channel_request)
         val send_request = Request.create(
             RequestOpcode.ChannelMessage,
-            version = 2u,
             reqId = 3u,
             route = "SEND".toByteArray(),
             payload = "Pdsggsd".toByteArray(),

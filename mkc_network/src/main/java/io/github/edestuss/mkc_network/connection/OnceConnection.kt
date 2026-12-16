@@ -1,15 +1,21 @@
 package io.github.edestuss.mkc_network
 
 import io.github.edestuss.mkc_codec.MkcCodec
+import io.github.edestuss.mkc_codec.MkcFramerConfig
+import io.github.edestuss.mkc_core.commands.request.MMA_VERSION
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_network.connection.Connection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeout
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
@@ -29,14 +35,17 @@ class OnceConnection(
     scope: CoroutineScope,
     proxy: Proxy?,
     targetAddress: InetSocketAddress,
+    codecChannel: ReceiveChannel<MkcFramerConfig>,
     val onClose: (OnceConnection) -> Unit,
     val requestTimeout: UInt,
-) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress) {
-    var responses = ConcurrentHashMap<UInt, CompletableDeferred<Response>>()
+    val maxPending: UInt
+) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress, codecChannel) {
+    private val responses = ConcurrentHashMap<UInt, CompletableDeferred<Response>>()
     private val responseDecoder = codec.newResponseStreamDecoder()
     private val buffer = ByteArray(1024 * 16)
     private var readerJob: Job? = null
     private var globalReqId = AtomicInteger(1)
+    private val requestsSemaphore = Semaphore(maxPending.toInt())
 
     @OptIn(ExperimentalAtomicApi::class)
     private val closed = AtomicBoolean(false)
@@ -57,10 +66,15 @@ class OnceConnection(
                     val decodedResponses = responseDecoder.feed(readBuffer)
 
                     for (response in decodedResponses) {
+                        if (response.headers.version != MMA_VERSION.toUByte()) {
+                            (IllegalArgumentException("Invalid MMA version")).printStackTrace()
+                        }
                         val deferred = responses[response.headers.reqId]
                         deferred?.complete(response)
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (!socket.isClosed) {
                     e.printStackTrace()
@@ -73,7 +87,9 @@ class OnceConnection(
     }
 
     suspend fun request(req: Request): Result<Response> {
+        requestsSemaphore.acquire()
         if (closed.load()) {
+            requestsSemaphore.release()
             return Result.failure(IllegalStateException("Connection is closed"))
         }
         val request =
@@ -82,28 +98,37 @@ class OnceConnection(
         val deferred = CompletableDeferred<Response>()
 
         if (responses.putIfAbsent(reqId, deferred) != null) {
-            return Result.failure<Response>(IllegalStateException("Request with reqId $reqId is already pending"))
+            requestsSemaphore.release()
+            return Result.failure(IllegalStateException("Request with reqId $reqId is already pending"))
         }
 
-        write(request).onFailure {
-            responses.remove(reqId, deferred)
-            return Result.failure(it)
-        }
-        val res = withTimeoutOrNull(requestTimeout.toLong().milliseconds) {
-            deferred.await()
-        }
-        return if (res == null) {
-            responses.remove(reqId, deferred)
+        return try {
+            write(request).onFailure {
+                responses.remove(reqId, deferred)
+                return Result.failure(it)
+            }
+            val res = withTimeout(requestTimeout.toLong().milliseconds) {
+                deferred.await()
+            }
+            return Result.success(res)
+        } catch (_: TimeoutCancellationException) {
             Result.failure(TimeoutException("Response waiting timeout"))
-        } else {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
             responses.remove(reqId, deferred)
-            Result.success(res)
+            requestsSemaphore.release()
         }
+
     }
 
+    @Synchronized
     override fun close() {
         cancelJob?.cancel()
         readerJob?.cancel()
+        codecChannelJob.cancel()
         if (!socket.isClosed) {
             socket.close()
         }

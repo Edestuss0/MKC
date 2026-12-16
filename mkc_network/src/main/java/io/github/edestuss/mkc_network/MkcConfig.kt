@@ -10,5 +10,7 @@ data class MkcConfig(
     val socketConnectTimeout: UInt,
     val socketAwaitTimeout: UInt = 300_000u,
     val channelSocketAwaitTimeout: UInt = 600_000u,
-    val defaultProxy: Proxy? = null
+    val defaultProxy: Proxy? = null,
+    val maxPendingRequestsPerConnection: UInt = 1024u,
+    val maxChannelHandlersInflight: UInt = 1024u,
 )

@@ -1,25 +1,28 @@
 package io.github.edestuss.mkc_network
 
 import io.github.edestuss.mkc_codec.MkcCodec
+import io.github.edestuss.mkc_codec.MkcFramerConfig
+import io.github.edestuss.mkc_core.commands.request.MMA_VERSION
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.request.RequestOpcode
 import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import io.github.edestuss.mkc_network.connection.Connection
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.nio.ByteBuffer
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.milliseconds
 
 private enum class ConnectionState {
@@ -33,35 +36,31 @@ class ChannelConnection(
     scope: CoroutineScope,
     proxy: Proxy?,
     targetAddress: InetSocketAddress,
+    codecChannel: ReceiveChannel<MkcFramerConfig>,
     val onClose: (ChannelConnection) -> Unit,
     val connectTimeout: UInt,
     val onChannelCallback: suspend (response: Response) -> Result<Unit>,
     val id: Int,
-) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress) {
-    var responses = ConcurrentHashMap<UInt, CompletableDeferred<Response>>()
+    maxInflightHandlers: UInt,
+    val onCallbackFailure: (Response, Throwable) -> Unit,
+) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress, codecChannel) {
     private val responseDecoder = codec.newResponseStreamDecoder()
     private val buffer = ByteArray(1024 * 16)
     private var readerJob: Job? = null
-    private var reservedResponses = mutableListOf<Response>()
+    private var dispatcherJob: Job? = null
+    private val reservedResponses = mutableListOf<Response>()
+    private val messages = Channel<Response>(maxInflightHandlers.toInt())
 
     @OptIn(ExperimentalAtomicApi::class)
     private val connectionState = AtomicReference(ConnectionState.Created)
 
-    init {
-        initCancelJob()
-    }
-
     @OptIn(ExperimentalAtomicApi::class)
-    private fun initReader(): Result<Unit> {
+    private fun initReader() {
+        if (connectionState.load() != ConnectionState.Connected) {
+            return
+        }
         socket.soTimeout = 0
         readerJob = scope.launch(Dispatchers.IO) {
-            for (response in reservedResponses) {
-                if (response.headers.opcode == ResponseOpcode.ChannelMessage) {
-                    scope.launch {
-                        onChannelCallback.invoke(response).onFailure { it.printStackTrace() }
-                    }
-                }
-            }
             try {
                 val readBuffer = ByteBuffer.wrap(buffer)
                 while (socket.isConnected && !socket.isClosed && connectionState.load() == ConnectionState.Connected) {
@@ -76,12 +75,10 @@ class ChannelConnection(
                     val decodedResponses = responseDecoder.feed(readBuffer)
 
                     for (response in decodedResponses) {
-                        if (response.headers.opcode == ResponseOpcode.ChannelMessage) {
-                            scope.launch {
-                                onChannelCallback.invoke(response)
-                                    .onFailure { it.printStackTrace() }
-                            }
+                        if (response.headers.version != MMA_VERSION.toUByte()) {
+                            (IllegalArgumentException("Invalid MMA version")).printStackTrace()
                         }
+                        messages.send(response)
                     }
 
                 }
@@ -93,7 +90,44 @@ class ChannelConnection(
                 close()
             }
         }
-        return Result.success(Unit)
+    }
+
+    private fun initDispatcher() {
+        dispatcherJob = scope.launch {
+            for (response in reservedResponses) {
+                if (
+                    response.headers.opcode !=
+                    ResponseOpcode.ChannelMessage
+                ) {
+                    continue
+                }
+
+                try {
+                    onChannelCallback(response)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onCallbackFailure(response, e)
+                }
+            }
+            reservedResponses.clear()
+            for (response in messages) {
+                if (
+                    response.headers.opcode !=
+                    ResponseOpcode.ChannelMessage
+                ) {
+                    continue
+                }
+
+                try {
+                    onChannelCallback(response)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onCallbackFailure(response, e)
+                }
+            }
+        }
     }
 
     @OptIn(ExperimentalAtomicApi::class)
@@ -120,7 +154,6 @@ class ChannelConnection(
                     val count = input.read(buffer)
                     if (count == -1) break
                     if (count == 0) continue
-                    initCancelJob()
 
                     readBuffer.position(0)
                     readBuffer.limit(count)
@@ -128,6 +161,9 @@ class ChannelConnection(
                     val responses = responseDecoder.feed(readBuffer)
                     var needed: Response? = null
                     for (response in responses) {
+                        if (response.headers.version != MMA_VERSION.toUByte()) {
+                            (IllegalArgumentException("Invalid MMA version")).printStackTrace()
+                        }
                         if (response.headers.reqId == request.headers.reqId && response.headers.opcode == ResponseOpcode.ChannelConnected) {
                             needed = response
                         } else {
@@ -150,7 +186,6 @@ class ChannelConnection(
             close()
             return Result.failure(TimeoutException("Channel connect timeout"))
         } else {
-            initReader().onFailure { close(); return Result.failure(it) }
             if (!connectionState.compareAndSet(
                     ConnectionState.Connecting,
                     ConnectionState.Connected
@@ -159,6 +194,8 @@ class ChannelConnection(
                 close()
                 return Result.failure(IllegalStateException("Connection state isn't Connecting"))
             }
+            initReader()
+            initDispatcher()
             return Result.success(result)
         }
     }
@@ -171,16 +208,16 @@ class ChannelConnection(
         return write(request)
     }
 
+    @Synchronized
     @OptIn(ExperimentalAtomicApi::class)
     override fun close() {
         connectionState.store(ConnectionState.Closing)
         cancelJob?.cancel()
         readerJob?.cancel()
+        codecChannelJob.cancel()
         if (!socket.isClosed) {
             socket.close()
         }
-        responses.values.forEach { it.cancel() }
-        responses.clear()
         connectionState.store(ConnectionState.Closed)
         onClose(this)
     }

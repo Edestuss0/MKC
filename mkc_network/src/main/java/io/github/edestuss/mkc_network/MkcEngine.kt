@@ -1,6 +1,7 @@
 package io.github.edestuss.mkc_network
 
 import io.github.edestuss.mkc_codec.MkcCodec
+import io.github.edestuss.mkc_codec.MkcFramerConfig
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.request.RequestOpcode
 import io.github.edestuss.mkc_core.commands.response.Response
@@ -12,6 +13,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -39,6 +42,13 @@ class MkcEngine(
     )
     private val channelCounter = AtomicInteger(1)
     private val engineState = AtomicReference(EngineState.Running)
+    private val codecChannel = Channel<MkcFramerConfig>(Channel.UNLIMITED)
+
+    fun changeConfig(config: MkcFramerConfig) {
+        scope.launch {
+            codecChannel.send(config)
+        }
+    }
 
     fun registerChannelCallback(route: String, callback: ChannelCallback): Result<Unit> {
         if (engineState.get() != EngineState.Running) {
@@ -108,8 +118,10 @@ class MkcEngine(
             scope,
             proxy ?: config.defaultProxy,
             addr,
+            codecChannel,
             { onceConnections.remove(it) },
             config.requestTimeout,
+            config.maxPendingRequestsPerConnection
         )
         onceConnections.add(connection)
         return Result.success(connection)
@@ -190,10 +202,15 @@ class MkcEngine(
                 scope,
                 proxy ?: config.defaultProxy,
                 addr,
+                codecChannel,
                 { channelConnections.remove(it.id, it) },
                 config.channelConnectTimeout,
                 onChannelCallback = { response -> channelCallback(response) },
-                id
+                id,
+                config.maxChannelHandlersInflight,
+                { res, e ->
+                    e.printStackTrace()
+                }
             )
 
             val response = connection.connect(request).getOrElse {

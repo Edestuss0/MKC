@@ -6,6 +6,8 @@ import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+const val MMA_VERSION = 2
+
 data class Request(
     val headers: RequestHeaders,
     val payload: ByteArray,
@@ -76,7 +78,6 @@ data class Request(
     companion object {
         fun create(
             opcode: RequestOpcode,
-            version: UByte,
             reqId: UInt,
             route: ByteArray,
             payload: ByteArray = byteArrayOf(),
@@ -102,7 +103,7 @@ data class Request(
             return Request(
                 headers = RequestHeaders(
                     opcode = opcode,
-                    version = version,
+                    version = MMA_VERSION.toUByte(),
                     reqId = reqId,
                     payloadLength = payload.size.toUInt(),
                     routeLength = route.size.toUByte(),
