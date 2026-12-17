@@ -9,6 +9,7 @@ import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
 import io.github.edestuss.mkc_network.channel.MkcChannel
+import io.github.edestuss.mkc_network.transport.openTcpSocket
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,7 +19,6 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
-import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -40,7 +40,8 @@ class MkcEngine(
         job + Dispatchers.IO + CoroutineName("MKCEngine")
     )
     private val channelCounter = AtomicInteger(1)
-    val engineState = AtomicReference(EngineState.Running)
+    private val engineState = AtomicReference(EngineState.Running)
+    val isClosed: Boolean get() = engineState.get() == EngineState.Closed
 
     @Synchronized
     fun changeConfig(newConfig: MkcFramerConfig) {
@@ -86,31 +87,16 @@ class MkcEngine(
         if (engineState.get() != EngineState.Running) {
             return Result.failure(IllegalStateException("Engine isn't running"))
         }
-        val effectiveProxy = proxy ?: config.defaultProxy
-
-        val socket = if (effectiveProxy != null) {
-            Socket(effectiveProxy)
-        } else {
-            Socket()
+        if ((onceConnections.size + channelConnections.size) >= config.maxConnections.toInt()) {
+            return Result.failure(IllegalStateException("Too many opened sockets"))
         }
-        val addr = InetSocketAddress(host, port)
 
-        socket.tcpNoDelay = true
-        socket.keepAlive = true
-
-        socket.soTimeout = 0
-
-        try {
-            socket.connect(
-                addr,
-                config.socketConnectTimeout.toInt()
-            )
-        } catch (e: Exception) {
-            runCatching {
-                socket.close()
-            }
-            return Result.failure(e)
-        }
+        val (socket, address) = openTcpSocket(
+            host,
+            port,
+            proxy ?: config.defaultProxy,
+            config.socketConnectTimeout
+        ).getOrElse { return Result.failure(it) }
 
         val connection = OnceConnection(
             socket,
@@ -118,7 +104,7 @@ class MkcEngine(
             config.socketAwaitTimeout,
             scope,
             proxy ?: config.defaultProxy,
-            addr,
+            address,
             { onceConnections.remove(it) },
             config.requestTimeout,
             config.maxPendingRequestsPerConnection
@@ -148,10 +134,7 @@ class MkcEngine(
                     proxy
                 ).getOrElse { return@withContext Result.failure(it) })
 
-            val response = connection.request(request).onFailure {
-                connection.close()
-                onceConnections.remove(connection)
-            }
+            val response = connection.request(request)
             return@withContext response
         }
     }
@@ -166,49 +149,34 @@ class MkcEngine(
             if (engineState.get() != EngineState.Running) {
                 return@withContext Result.failure(IllegalStateException("Engine isn't running"))
             }
+            if ((onceConnections.size + channelConnections.size) >= config.maxConnections.toInt()) {
+                return@withContext Result.failure(IllegalStateException("Too many opened sockets"))
+            }
             if (!request.route.contentEquals(ReservedRoutes.ChannelConnect.displayName().toByteArray()) || request.headers.opcode != RequestOpcode.ChannelConnect) {
                 return@withContext Result.failure(IllegalArgumentException("Request doesn't match channel connect requirements"))
             }
-            val effectiveProxy = proxy ?: config.defaultProxy
 
-            val socket = if (effectiveProxy != null) {
-                Socket(effectiveProxy)
-            } else {
-                Socket()
-            }
-            val addr = InetSocketAddress(host, port)
+            val (socket, address) = openTcpSocket(
+                host,
+                port,
+                proxy ?: config.defaultProxy,
+                config.socketConnectTimeout
+            ).getOrElse { return@withContext Result.failure(it) }
 
-            socket.tcpNoDelay = true
-            socket.keepAlive = true
-
-            socket.soTimeout = 0
-
-            try {
-                socket.connect(
-                    addr,
-                    config.socketConnectTimeout.toInt()
-                )
-            } catch (e: Exception) {
-                runCatching {
-                    socket.close()
-                }
-                return@withContext Result.failure(e)
-            }
-
-            val id = channelCounter.incrementAndGet()
+            val id = channelCounter.getAndIncrement()
             val connection = ChannelConnection(
                 socket,
                 codec,
                 config.channelSocketAwaitTimeout,
                 scope,
                 proxy ?: config.defaultProxy,
-                addr,
+                address,
                 { channelConnections.remove(it.id) },
                 config.channelConnectTimeout,
                 onChannelCallback = { response -> channelCallback(response) },
                 id,
-                config.maxChannelHandlersInflight,
-                { res, e ->
+                config.maxChannelHandlersInFlight,
+                { _, e ->
                     e.printStackTrace()
                 }
             )

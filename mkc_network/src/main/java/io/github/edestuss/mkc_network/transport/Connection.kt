@@ -1,7 +1,6 @@
-package io.github.edestuss.mkc_network.connection
+package io.github.edestuss.mkc_network.transport
 
 import io.github.edestuss.mkc_codec.MkcCodec
-import io.github.edestuss.mkc_codec.MkcFramerConfig
 import io.github.edestuss.mkc_core.commands.request.MMA_VERSION
 import io.github.edestuss.mkc_core.commands.request.Request
 import kotlinx.coroutines.CoroutineScope
@@ -11,12 +10,12 @@ import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
-import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration
 
-open class Connection(
+internal open class Connection(
     val socket: Socket,
-    var codec: MkcCodec,
-    val awaitConfig: UInt,
+    val codec: MkcCodec,
+    val awaitConfig: Duration,
     val scope: CoroutineScope,
     val proxy: Proxy?,
     val targetAddress: InetSocketAddress,
@@ -29,13 +28,9 @@ open class Connection(
     open fun initCancelJob() {
         cancelJob?.cancel()
         cancelJob = scope.launch {
-            delay(awaitConfig.toLong().milliseconds)
+            delay(awaitConfig)
             close()
         }
-    }
-
-    fun changeConfig(config: MkcFramerConfig) {
-        codec.changeConfig(config)
     }
 
     @Synchronized
@@ -56,6 +51,7 @@ open class Connection(
             output.write(frame)
             initCancelJob()
         } catch (e: Exception) {
+            close()
             return Result.failure(e)
         }
         return Result.success(Unit)

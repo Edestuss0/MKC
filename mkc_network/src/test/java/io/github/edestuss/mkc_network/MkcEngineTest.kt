@@ -17,9 +17,9 @@ class MkcEngineTest {
     fun test() = runBlocking {
         val engine = MkcEngine(
             MkcConfig(
-                requestTimeout = 5000u,
-                socketConnectTimeout = 5000u,
-                channelConnectTimeout = 5000u,
+                requestTimeout = 5.seconds,
+                socketConnectTimeout = 5.seconds,
+                channelConnectTimeout = 5.seconds,
                 framerConfig = MkcFramerConfig()
             )
         )

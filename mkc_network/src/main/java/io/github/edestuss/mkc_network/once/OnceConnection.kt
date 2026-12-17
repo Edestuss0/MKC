@@ -1,85 +1,57 @@
 package io.github.edestuss.mkc_network
 
 import io.github.edestuss.mkc_codec.MkcCodec
-import io.github.edestuss.mkc_core.commands.request.MMA_VERSION
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.response.Response
-import io.github.edestuss.mkc_network.connection.Connection
+import io.github.edestuss.mkc_network.once.initReaderJob
+import io.github.edestuss.mkc_network.transport.Connection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
-import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
-import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration
 
 @OptIn(ExperimentalAtomicApi::class)
-class OnceConnection(
+internal class OnceConnection(
     socket: Socket,
     codec: MkcCodec,
-    awaitConfig: UInt,
+    awaitConfig: Duration,
     scope: CoroutineScope,
     proxy: Proxy?,
     targetAddress: InetSocketAddress,
     val onClose: (OnceConnection) -> Unit,
-    val requestTimeout: UInt,
+    val requestTimeout: Duration,
     val maxPending: UInt
 ) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress) {
     private val responses = ConcurrentHashMap<UInt, CompletableDeferred<Response>>()
-    private val responseDecoder = codec.newResponseStreamDecoder()
-    private val buffer = ByteArray(1024 * 16)
-    private var readerJob: Job? = null
-    private var globalReqId = AtomicInteger(1)
-    private val requestsSemaphore = Semaphore(maxPending.toInt())
 
     @OptIn(ExperimentalAtomicApi::class)
     private val closed = AtomicBoolean(false)
+    private val readerJob = initReaderJob(
+        scope = scope,
+        socket = socket,
+        responseDecoder = codec.newResponseStreamDecoder(),
+        input = input,
+        initCancelJob = { initCancelJob() },
+        closed = closed,
+        responses = responses,
+        close = { close() }
+    )
+    private var globalReqId = AtomicInteger(1)
+    private val requestsSemaphore = Semaphore(maxPending.toInt())
 
     init {
-        readerJob = scope.launch(Dispatchers.IO) {
-            try {
-                val readBuffer = ByteBuffer.wrap(buffer)
-                while (socket.isConnected && !socket.isClosed && !closed.load()) {
-                    val count = input.read(buffer)
-                    if (count == -1) break
-                    if (count == 0) continue
-                    initCancelJob()
-
-                    readBuffer.position(0)
-                    readBuffer.limit(count)
-
-                    val decodedResponses = responseDecoder.feed(readBuffer)
-
-                    for (response in decodedResponses) {
-                        if (response.headers.version != MMA_VERSION.toUByte()) {
-                            (IllegalArgumentException("Invalid MMA version")).printStackTrace()
-                        }
-                        val deferred = responses[response.headers.reqId]
-                        deferred?.complete(response)
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (!socket.isClosed) {
-                    e.printStackTrace()
-                }
-            } finally {
-                close()
-            }
-        }
         initCancelJob()
     }
 
@@ -104,7 +76,7 @@ class OnceConnection(
                 responses.remove(reqId, deferred)
                 return Result.failure(it)
             }
-            val res = withTimeout(requestTimeout.toLong().milliseconds) {
+            val res = withTimeout(requestTimeout) {
                 deferred.await()
             }
             return Result.success(res)
@@ -121,15 +93,27 @@ class OnceConnection(
 
     }
 
+    private fun failPendingRequests(cause: Throwable) {
+        responses.values.forEach { deferred ->
+            deferred.completeExceptionally(cause)
+        }
+
+        responses.clear()
+    }
+
     @Synchronized
     override fun close() {
+        if (!closed.compareAndSet(false, true)) {
+            return
+        }
         cancelJob?.cancel()
         readerJob?.cancel()
         if (!socket.isClosed) {
             socket.close()
         }
-        responses.values.forEach { it.cancel() }
-        responses.clear()
+
+        failPendingRequests(IOException("Connection closed"))
+
         closed.store(true)
         onClose(this)
     }

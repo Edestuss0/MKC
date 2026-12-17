@@ -3,15 +3,14 @@ package io.github.edestuss.mkc_network.channel
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.request.RequestOpcode
 import io.github.edestuss.mkc_network.ChannelConnection
-import io.github.edestuss.mkc_network.EngineState
 import io.github.edestuss.mkc_network.MkcEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-class MkcChannel(
+class MkcChannel internal constructor(
     val id: Int,
     val engine: MkcEngine,
-    val connection: ChannelConnection,
+    internal val connection: ChannelConnection,
 ) : AutoCloseable {
 
     override fun close() {
@@ -20,8 +19,8 @@ class MkcChannel(
 
     suspend fun send(request: Request): Result<Unit> {
         return withContext(Dispatchers.IO) {
-            if (engine.engineState.get() != EngineState.Running) {
-                return@withContext Result.failure(IllegalStateException("Engine isn't running"))
+            if (engine.isClosed) {
+                return@withContext Result.failure(IllegalStateException("Engine is closed"))
             }
             if (request.headers.opcode != RequestOpcode.ChannelMessage) {
                 return@withContext Result.failure(IllegalArgumentException("Request opcode must be ChannelMessage"))
