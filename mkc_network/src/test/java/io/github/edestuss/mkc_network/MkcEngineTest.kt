@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class MkcEngineTest {
 
@@ -55,14 +56,33 @@ class MkcEngineTest {
             route = "SEND".toByteArray(),
             payload = "Pdsggsd".toByteArray(),
         )
-        channel_response.getOrThrow().second.send(send_request)
+        val change_request = Request.create(
+            RequestOpcode.ChannelMessage,
+            reqId = 4u,
+            route = "CHANGE".toByteArray(),
+            payload = "Pdsggsd".toByteArray(),
+        )
+        val channel = channel_response.getOrThrow().second
+        channel.send(send_request)
         println("Channel result: ${channel_response.getOrNull()?.first}")
         println("Channel error: ${channel_response.exceptionOrNull()?.stackTraceToString()}")
         delay(1000.milliseconds)
+        channel.send(change_request)
+        delay(3.seconds)
+        engine.changeConfig(MkcFramerConfig(headerLength = 35u))
+        val request2 = Request.create(
+            RequestOpcode.Once,
+            reqId = 2u,
+            route = "TEST".toByteArray(),
+            payload = "Pdsggsd".toByteArray(),
+        )
+        val response2 = engine.once("127.0.0.1", 8080, request2)
+
 
         assert(connect)
         assert(send)
         assert(request.payload.contentEquals(response.getOrThrow().payload))
+        assert(request2.payload.contentEquals(response2.getOrThrow().payload))
         org.junit.Assert.assertTrue(
             "Channel registration failed: ${channel_response.exceptionOrNull()}",
             channel_response.isSuccess

@@ -1,7 +1,6 @@
 package io.github.edestuss.mkc_network
 
 import io.github.edestuss.mkc_codec.MkcCodec
-import io.github.edestuss.mkc_codec.MkcFramerConfig
 import io.github.edestuss.mkc_core.commands.request.MMA_VERSION
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.response.Response
@@ -12,7 +11,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeout
@@ -35,11 +33,10 @@ class OnceConnection(
     scope: CoroutineScope,
     proxy: Proxy?,
     targetAddress: InetSocketAddress,
-    codecChannel: ReceiveChannel<MkcFramerConfig>,
     val onClose: (OnceConnection) -> Unit,
     val requestTimeout: UInt,
     val maxPending: UInt
-) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress, codecChannel) {
+) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress) {
     private val responses = ConcurrentHashMap<UInt, CompletableDeferred<Response>>()
     private val responseDecoder = codec.newResponseStreamDecoder()
     private val buffer = ByteArray(1024 * 16)
@@ -128,7 +125,6 @@ class OnceConnection(
     override fun close() {
         cancelJob?.cancel()
         readerJob?.cancel()
-        codecChannelJob.cancel()
         if (!socket.isClosed) {
             socket.close()
         }

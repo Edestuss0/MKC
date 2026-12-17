@@ -6,7 +6,6 @@ import io.github.edestuss.mkc_core.commands.request.MMA_VERSION
 import io.github.edestuss.mkc_core.commands.request.Request
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
@@ -21,16 +20,10 @@ open class Connection(
     val scope: CoroutineScope,
     val proxy: Proxy?,
     val targetAddress: InetSocketAddress,
-    val codecChannel: ReceiveChannel<MkcFramerConfig>
 ) {
     protected val input = socket.getInputStream()
     protected val output = socket.getOutputStream()
     protected var cancelJob: Job? = null
-    protected val codecChannelJob = scope.launch {
-        for (config in codecChannel) {
-            changeConfig(config)
-        }
-    }
 
     @Synchronized
     open fun initCancelJob() {
@@ -74,6 +67,5 @@ open class Connection(
         if (!socket.isClosed) {
             socket.close()
         }
-        codecChannelJob.cancel()
     }
 }

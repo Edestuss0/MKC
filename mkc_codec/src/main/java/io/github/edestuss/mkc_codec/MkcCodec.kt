@@ -21,7 +21,19 @@ class MkcCodec(
 
     @Synchronized
     fun changeConfig(newConfig: MkcFramerConfig) {
-        layout = CodecLayout.create(newConfig, generation = layout.generation + 1L)
+        val current = layout
+        if (current.generation == Long.MAX_VALUE) {
+            throw MkcCodecException.InvalidConfiguration(
+                "Codec configuration generation is exhausted",
+            )
+        }
+
+        val replacement = CodecLayout.create(
+            config = newConfig,
+            generation = current.generation + 1L,
+        )
+
+        layout = replacement
     }
 
     fun encodeRequest(request: Request): ByteArray {
@@ -43,8 +55,8 @@ class MkcCodec(
     fun newResponseStreamDecoder(
         initialCapacity: Int = DEFAULT_STREAM_BUFFER_SIZE,
     ): MkcResponseStreamDecoder {
-        val current = layout
-        return MkcResponseStreamDecoder(this, initialCapacity, current)
+        require(initialCapacity > 0) { "initialCapacity must be positive" }
+        return MkcResponseStreamDecoder(this, initialCapacity)
     }
 
     internal fun currentLayout(): CodecLayout = layout
@@ -498,16 +510,18 @@ internal data class CodecLayout(
 class MkcResponseStreamDecoder internal constructor(
     private val codec: MkcCodec,
     initialCapacity: Int,
-    initialLayout: CodecLayout,
 ) {
     private val initialCapacity = initialCapacity.also {
         require(it > 0) { "initialCapacity must be positive" }
     }
 
-    private var layout: CodecLayout = initialLayout
+    private var frameLayout: CodecLayout? = null
+
     private var buffer: ByteBuffer = ByteBuffer.allocate(
-        initialCapacity.coerceAtMost(initialLayout.maxFrameSize),
+        initialCapacity.coerceAtMost(codec.currentLayout().maxFrameSize),
     )
+
+    private var feeding: Boolean = false
 
     val bufferedBytes: Int
         @Synchronized get() = buffer.position()
@@ -522,59 +536,56 @@ class MkcResponseStreamDecoder internal constructor(
     @Synchronized
     fun feed(input: ByteArray): List<Response> = feed(ByteBuffer.wrap(input))
 
-
     @Synchronized
     fun feed(input: ByteBuffer, emit: (Response) -> Unit) {
-        refreshLayoutIfPossible()
+        check(!feeding) { "MkcResponseStreamDecoder.feed() cannot be called recursively" }
+        feeding = true
 
-        while (input.hasRemaining()) {
+        try {
             drain(emit)
-            refreshLayoutIfPossible()
 
-            if (!buffer.hasRemaining()) grow()
+            while (input.hasRemaining()) {
+                if (!buffer.hasRemaining()) {
+                    grow()
+                }
 
-            val count = minOf(input.remaining(), buffer.remaining())
-            val oldLimit = input.limit()
-            input.limit(input.position() + count)
-            try {
-                buffer.put(input)
-            } finally {
-                input.limit(oldLimit)
+                val count = minOf(input.remaining(), buffer.remaining())
+                val oldLimit = input.limit()
+                input.limit(input.position() + count)
+                try {
+                    buffer.put(input)
+                } finally {
+                    input.limit(oldLimit)
+                }
+
+                drain(emit)
             }
 
             drain(emit)
+        } finally {
+            feeding = false
         }
-
-        refreshLayoutIfPossible()
-        drain(emit)
     }
 
     @Synchronized
     fun reset() {
-        layout = codec.currentLayout()
-        buffer = ByteBuffer.allocate(initialCapacity.coerceAtMost(layout.maxFrameSize))
-    }
-
-    private fun refreshLayoutIfPossible() {
-        val latest = codec.currentLayout()
-        if (latest.generation == layout.generation) return
-
-        if (buffer.position() != 0) {
-            throw MkcCodecException.ConfigurationChanged(
-                "Codec configuration changed while $bufferedBytes bytes of a Response frame were buffered. " +
-                        "Finish decoding with the old config or call reset() to discard the partial frame.",
-            )
-        }
-
-        layout = latest
-        buffer = ByteBuffer.allocate(initialCapacity.coerceAtMost(latest.maxFrameSize))
+        frameLayout = null
+        val current = codec.currentLayout()
+        buffer = ByteBuffer.allocate(initialCapacity.coerceAtMost(current.maxFrameSize))
     }
 
     private fun drain(emit: (Response) -> Unit) {
         buffer.flip()
         try {
-            while (true) {
-                val response = codec.decodeResponse(buffer, layout) ?: break
+            while (buffer.hasRemaining()) {
+                val current = frameLayout ?: codec.currentLayout().also {
+                    frameLayout = it
+                }
+
+                val response = codec.decodeResponse(buffer, current)
+                    ?: break
+
+                frameLayout = null
                 emit(response)
             }
         } finally {
@@ -583,15 +594,17 @@ class MkcResponseStreamDecoder internal constructor(
     }
 
     private fun grow() {
+        val current = frameLayout ?: codec.currentLayout()
         val currentCapacity = buffer.capacity()
-        if (currentCapacity >= layout.maxFrameSize) {
+
+        if (currentCapacity >= current.maxFrameSize) {
             throw MkcCodecException.InvalidFrame(
                 "Incomplete Response frame reached the configured maximum frame size",
             )
         }
 
         val nextCapacity = minOf(
-            layout.maxFrameSize.toLong(),
+            current.maxFrameSize.toLong(),
             maxOf(currentCapacity.toLong() * 2L, currentCapacity.toLong() + 1L),
         ).toInt()
 

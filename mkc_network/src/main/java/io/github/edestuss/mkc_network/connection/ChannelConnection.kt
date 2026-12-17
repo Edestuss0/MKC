@@ -1,7 +1,6 @@
 package io.github.edestuss.mkc_network
 
 import io.github.edestuss.mkc_codec.MkcCodec
-import io.github.edestuss.mkc_codec.MkcFramerConfig
 import io.github.edestuss.mkc_core.commands.request.MMA_VERSION
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.request.RequestOpcode
@@ -12,7 +11,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetSocketAddress
@@ -36,14 +34,13 @@ class ChannelConnection(
     scope: CoroutineScope,
     proxy: Proxy?,
     targetAddress: InetSocketAddress,
-    codecChannel: ReceiveChannel<MkcFramerConfig>,
     val onClose: (ChannelConnection) -> Unit,
     val connectTimeout: UInt,
     val onChannelCallback: suspend (response: Response) -> Result<Unit>,
     val id: Int,
     maxInflightHandlers: UInt,
     val onCallbackFailure: (Response, Throwable) -> Unit,
-) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress, codecChannel) {
+) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress) {
     private val responseDecoder = codec.newResponseStreamDecoder()
     private val buffer = ByteArray(1024 * 16)
     private var readerJob: Job? = null
@@ -214,7 +211,6 @@ class ChannelConnection(
         connectionState.store(ConnectionState.Closing)
         cancelJob?.cancel()
         readerJob?.cancel()
-        codecChannelJob.cancel()
         if (!socket.isClosed) {
             socket.close()
         }

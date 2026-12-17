@@ -14,8 +14,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -43,12 +41,14 @@ class MkcEngine(
     )
     private val channelCounter = AtomicInteger(1)
     val engineState = AtomicReference(EngineState.Running)
-    private val codecChannel = Channel<MkcFramerConfig>(Channel.UNLIMITED)
 
-    fun changeConfig(config: MkcFramerConfig) {
-        scope.launch {
-            codecChannel.send(config)
+    @Synchronized
+    fun changeConfig(newConfig: MkcFramerConfig) {
+        check(engineState.get() == EngineState.Running) {
+            "Cannot change codec config: engine isn't running"
         }
+
+        codec.changeConfig(newConfig)
     }
 
     fun registerChannelCallback(route: String, callback: ChannelCallback): Result<Unit> {
@@ -119,7 +119,6 @@ class MkcEngine(
             scope,
             proxy ?: config.defaultProxy,
             addr,
-            codecChannel,
             { onceConnections.remove(it) },
             config.requestTimeout,
             config.maxPendingRequestsPerConnection
@@ -204,7 +203,6 @@ class MkcEngine(
                 scope,
                 proxy ?: config.defaultProxy,
                 addr,
-                codecChannel,
                 { channelConnections.remove(it.id) },
                 config.channelConnectTimeout,
                 onChannelCallback = { response -> channelCallback(response) },
