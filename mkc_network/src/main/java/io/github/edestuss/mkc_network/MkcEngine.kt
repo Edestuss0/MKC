@@ -8,6 +8,7 @@ import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
+import io.github.edestuss.mkc_network.channel.MkcChannel
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,15 +25,15 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-private enum class EngineState {
+enum class EngineState {
     Running, Closing, Closed
 }
 
 class MkcEngine(
     val config: MkcConfig
 ) : AutoCloseable {
-    private var onceConnections: MutableList<OnceConnection> = mutableListOf()
-    private var channelConnections = ConcurrentHashMap<Int, ChannelConnection>()
+    private var onceConnections = ConcurrentHashMap.newKeySet<OnceConnection>()
+    private var channelConnections = ConcurrentHashMap<Int, MkcChannel>()
     private var codec: MkcCodec = MkcCodec(config.framerConfig)
     private var channelCallbacks = ConcurrentHashMap<String, ChannelCallback>()
 
@@ -41,7 +42,7 @@ class MkcEngine(
         job + Dispatchers.IO + CoroutineName("MKCEngine")
     )
     private val channelCounter = AtomicInteger(1)
-    private val engineState = AtomicReference(EngineState.Running)
+    val engineState = AtomicReference(EngineState.Running)
     private val codecChannel = Channel<MkcFramerConfig>(Channel.UNLIMITED)
 
     fun changeConfig(config: MkcFramerConfig) {
@@ -135,9 +136,10 @@ class MkcEngine(
             if (request.headers.opcode != RequestOpcode.Once) {
                 return@withContext Result.failure(IllegalArgumentException("Request opcode must be Once"))
             }
+            val effectiveProxy = proxy ?: config.defaultProxy
             val foundConn: OnceConnection? = onceConnections.firstOrNull {
                         it.targetAddress == InetSocketAddress(host, port) &&
-                        (proxy == null || it.proxy == proxy) && it.socket.isConnected && !it.socket.isClosed
+                                (it.proxy == effectiveProxy) && it.socket.isConnected && !it.socket.isClosed
             }
 
             val connection: OnceConnection =
@@ -160,7 +162,7 @@ class MkcEngine(
         port: Int,
         request: Request,
         proxy: Proxy? = null
-    ): Result<Pair<Response, Int>> {
+    ): Result<Pair<Response, MkcChannel>> {
         return withContext(Dispatchers.IO) {
             if (engineState.get() != EngineState.Running) {
                 return@withContext Result.failure(IllegalStateException("Engine isn't running"))
@@ -203,7 +205,7 @@ class MkcEngine(
                 proxy ?: config.defaultProxy,
                 addr,
                 codecChannel,
-                { channelConnections.remove(it.id, it) },
+                { channelConnections.remove(it.id) },
                 config.channelConnectTimeout,
                 onChannelCallback = { response -> channelCallback(response) },
                 id,
@@ -220,33 +222,17 @@ class MkcEngine(
             }
 
             if (response.headers.opcode == ResponseOpcode.ChannelConnected) {
-                channelConnections.put(id, connection)
-                return@withContext Result.success(response to connection.id)
+                val channel = MkcChannel(
+                    id = id,
+                    connection = connection,
+                    engine = this@MkcEngine
+                )
+                channelConnections.put(id, channel)
+                return@withContext Result.success(response to channel)
             } else {
                 connection.close()
                 channelConnections.remove(connection.id)
                 return@withContext Result.failure(IOException("Cannot connect to channel: ${response.payload.contentToString()}"))
-            }
-        }
-    }
-
-    suspend fun sendToChannel(request: Request, id: Int): Result<Unit> {
-        return withContext(Dispatchers.IO) {
-            if (engineState.get() != EngineState.Running) {
-                return@withContext Result.failure(IllegalStateException("Engine isn't running"))
-            }
-            if (request.headers.opcode != RequestOpcode.ChannelMessage) {
-                return@withContext Result.failure(IllegalArgumentException("Request opcode must be ChannelMessage"))
-            }
-            val connection = channelConnections[id]
-
-            if (connection == null) {
-                return@withContext Result.failure(NoSuchElementException("Cannot find channel socket"))
-            } else {
-                connection.send(request).onFailure {
-                    return@withContext Result.failure(it)
-                }
-                return@withContext Result.success(Unit)
             }
         }
     }

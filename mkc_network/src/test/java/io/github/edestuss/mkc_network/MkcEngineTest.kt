@@ -55,7 +55,7 @@ class MkcEngineTest {
             route = "SEND".toByteArray(),
             payload = "Pdsggsd".toByteArray(),
         )
-        engine.sendToChannel(send_request, channel_response.getOrThrow().second)
+        channel_response.getOrThrow().second.send(send_request)
         println("Channel result: ${channel_response.getOrNull()?.first}")
         println("Channel error: ${channel_response.exceptionOrNull()?.stackTraceToString()}")
         delay(1000.milliseconds)
