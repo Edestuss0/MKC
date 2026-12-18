@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -41,7 +42,19 @@ class MkcEngine private constructor(
     )
     private val channelCounter = AtomicInteger(1)
     private val engineState = AtomicReference(EngineState.Running)
-    val isClosed: Boolean get() = engineState.get() == EngineState.Closed
+    val isRunning: Boolean
+        get() = engineState.get() == EngineState.Running
+
+    val isClosed: Boolean
+        get() = engineState.get() != EngineState.Running
+    private val connectionSlots = Semaphore(config.maxConnections.toInt())
+
+    private fun acquireConnectionSlot(): Boolean =
+        connectionSlots.tryAcquire()
+
+    private fun releaseConnectionSlot() {
+        connectionSlots.release()
+    }
 
     @Synchronized
     fun changeConfig(newConfig: MkcFramerConfig) {
@@ -53,7 +66,7 @@ class MkcEngine private constructor(
     }
 
     fun registerChannelCallback(route: String, callback: ChannelCallback): Result<Unit> {
-        if (engineState.get() != EngineState.Running) {
+        if (!isRunning) {
             return Result.failure(IllegalStateException("Engine isn't running"))
         }
         val previous = channelCallbacks.putIfAbsent(route, callback)
@@ -70,7 +83,7 @@ class MkcEngine private constructor(
     }
 
     private suspend fun channelCallback(response: Response): Result<Unit> {
-        if (engineState.get() != EngineState.Running) {
+        if (!isRunning) {
             return Result.failure(IllegalStateException("Engine isn't running"))
         }
         val callback = channelCallbacks[response.route.decodeToString()] ?: return Result.failure(
@@ -84,10 +97,10 @@ class MkcEngine private constructor(
     }
 
     private fun openOnceSocket(host: String, port: Int, proxy: Proxy?): Result<OnceConnection> {
-        if (engineState.get() != EngineState.Running) {
+        if (!isRunning) {
             return Result.failure(IllegalStateException("Engine isn't running"))
         }
-        if ((onceConnections.size + channelConnections.size) >= config.maxConnections.toInt()) {
+        if (!acquireConnectionSlot()) {
             return Result.failure(IllegalStateException("Too many opened sockets"))
         }
 
@@ -105,17 +118,18 @@ class MkcEngine private constructor(
             scope,
             proxy ?: config.defaultProxy,
             address,
-            { onceConnections.remove(it) },
+            { onceConnections.remove(it); releaseConnectionSlot() },
             config.requestTimeout,
             config.maxPendingRequestsPerConnection
         )
+        connection.start().getOrElse { connection.close(); return Result.failure(it); }
         onceConnections.add(connection)
         return Result.success(connection)
     }
 
     suspend fun once(host: String, port: Int, request: Request, proxy: Proxy? = null): Result<Response> {
         return withContext(Dispatchers.IO) {
-            if (engineState.get() != EngineState.Running) {
+            if (!isRunning) {
                 return@withContext Result.failure(IllegalStateException("Engine isn't running"))
             }
             if (request.headers.opcode != RequestOpcode.Once) {
@@ -146,10 +160,10 @@ class MkcEngine private constructor(
         proxy: Proxy? = null
     ): Result<Pair<Response, MkcChannel>> {
         return withContext(Dispatchers.IO) {
-            if (engineState.get() != EngineState.Running) {
+            if (!isRunning) {
                 return@withContext Result.failure(IllegalStateException("Engine isn't running"))
             }
-            if ((onceConnections.size + channelConnections.size) >= config.maxConnections.toInt()) {
+            if (!acquireConnectionSlot()) {
                 return@withContext Result.failure(IllegalStateException("Too many opened sockets"))
             }
             if (!request.route.contentEquals(ReservedRoutes.ChannelConnect.displayName().toByteArray()) || request.headers.opcode != RequestOpcode.ChannelConnect) {
@@ -171,7 +185,7 @@ class MkcEngine private constructor(
                 scope,
                 proxy ?: config.defaultProxy,
                 address,
-                { channelConnections.remove(it.id) },
+                { channelConnections.remove(it.id); releaseConnectionSlot() },
                 config.channelConnectTimeout,
                 onChannelCallback = { response -> channelCallback(response) },
                 id,

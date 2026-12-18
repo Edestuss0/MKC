@@ -19,8 +19,8 @@ class MkcChannel internal constructor(
 
     suspend fun send(request: Request): Result<Unit> {
         return withContext(Dispatchers.IO) {
-            if (engine.isClosed) {
-                return@withContext Result.failure(IllegalStateException("Engine is closed"))
+            if (!engine.isRunning) {
+                return@withContext Result.failure(IllegalStateException("Engine isn't running"))
             }
             if (request.headers.opcode != RequestOpcode.ChannelMessage) {
                 return@withContext Result.failure(IllegalArgumentException("Request opcode must be ChannelMessage"))

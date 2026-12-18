@@ -170,10 +170,6 @@ class Request(
                     opcode = opcode,
                     version = MMA_VERSION.toUByte(),
                     reqId = reqId,
-                    payloadLength = payload.size.toUInt(),
-                    routeLength = route.size.toUByte(),
-                    optionsLength = optionsLength.toUInt(),
-                    optionsCount = options.size.toUByte(),
                 ),
                 payload = payload,
                 route = route,
@@ -181,4 +177,16 @@ class Request(
             )
         }
     }
+
+    fun copy(
+        headers: RequestHeaders = this.headers,
+        payload: ByteArray = this.payload,
+        route: ByteArray = this.route,
+        options: List<MkcOption> = this.options,
+    ): Request = Request(
+        headers = headers,
+        payload = payload,
+        route = route,
+        options = options,
+    )
 }

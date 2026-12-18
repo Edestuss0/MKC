@@ -70,8 +70,8 @@ class MkcCodec(
 
         val bodyLength = checkedBodyLength(
             routeLength = header.routeLength.toLong(),
-            optionsLength = header.optionsLength.toLong(),
-            payloadLength = header.payloadLength.toLong(),
+            optionsLength = header.optionsLength,
+            payloadLength = header.payloadLength,
             maxMessageLength = current.config.maxMessageLength,
             reqId = header.reqId,
         )

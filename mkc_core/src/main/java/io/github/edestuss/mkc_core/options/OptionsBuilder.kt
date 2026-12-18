@@ -72,6 +72,6 @@ class OptionsBuilder {
         return this
     }
 
-    fun build(): List<MkcOption> = options
+    fun build(): List<MkcOption> = options.toList()
 
 }

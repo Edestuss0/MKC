@@ -8,6 +8,7 @@ import io.github.edestuss.mkc_network.transport.Connection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeout
@@ -38,21 +39,28 @@ internal class OnceConnection(
 
     @OptIn(ExperimentalAtomicApi::class)
     private val closed = AtomicBoolean(false)
-    private val readerJob = initReaderJob(
-        scope = scope,
-        socket = socket,
-        responseDecoder = codec.newResponseStreamDecoder(),
-        input = input,
-        initCancelJob = { initCancelJob() },
-        closed = closed,
-        responses = responses,
-        close = { close() }
-    )
+    private var readerJob: Job? = null
     private var globalReqId = AtomicInteger(1)
     private val requestsSemaphore = Semaphore(maxPending.toInt())
 
-    init {
-        initCancelJob()
+    fun start(): Result<Unit> {
+        try {
+            check(readerJob == null)
+            readerJob = initReaderJob(
+                scope = scope,
+                socket = socket,
+                responseDecoder = codec.newResponseStreamDecoder(),
+                input = input,
+                initCancelJob = { initCancelJob() },
+                closed = closed,
+                responses = responses,
+                close = { close() }
+            )
+            initCancelJob()
+            return Result.success(Unit)
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
     }
 
     suspend fun request(req: Request): Result<Response> {
