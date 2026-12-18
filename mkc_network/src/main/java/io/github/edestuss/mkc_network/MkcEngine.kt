@@ -27,7 +27,7 @@ enum class EngineState {
     Running, Closing, Closed
 }
 
-class MkcEngine(
+class MkcEngine private constructor(
     val config: MkcConfig
 ) : AutoCloseable {
     private var onceConnections = ConcurrentHashMap.newKeySet<OnceConnection>()
@@ -214,5 +214,12 @@ class MkcEngine(
         job.cancel()
         scope.cancel()
         engineState.set(EngineState.Closed)
+    }
+
+    companion object {
+        fun init(config: MkcConfig): Result<MkcEngine> {
+            config.validate().onFailure { return Result.failure(it) }
+            return Result.success(MkcEngine(config))
+        }
     }
 }

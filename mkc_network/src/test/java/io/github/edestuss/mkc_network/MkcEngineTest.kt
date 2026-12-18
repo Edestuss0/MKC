@@ -3,6 +3,7 @@ package io.github.edestuss.mkc_network
 import io.github.edestuss.mkc_codec.MkcFramerConfig
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.request.RequestOpcode
+import io.github.edestuss.mkc_core.options.OptionsBuilder
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
 import kotlinx.coroutines.delay
@@ -15,19 +16,21 @@ class MkcEngineTest {
 
     @Test
     fun test() = runBlocking {
-        val engine = MkcEngine(
+        val engine = MkcEngine.init(
             MkcConfig(
                 requestTimeout = 5.seconds,
                 socketConnectTimeout = 5.seconds,
                 channelConnectTimeout = 5.seconds,
                 framerConfig = MkcFramerConfig()
             )
-        )
+        ).getOrThrow()
         val request = Request.create(
             RequestOpcode.Once,
             reqId = 2u,
             route = "TEST".toByteArray(),
             payload = "Pdsggsd".toByteArray(),
+            options = OptionsBuilder().setOptionInt("POW", 12).setOptionBoolean("USER", true)
+                .build()
         )
         var connect = false
         var send = false

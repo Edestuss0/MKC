@@ -17,4 +17,32 @@ data class MkcConfig(
     val maxPendingRequestsPerConnection: UInt = 1024u,
     val maxChannelHandlersInFlight: UInt = 1024u,
     val maxConnections: UInt = 512u,
-)
+) {
+    fun validate(): Result<Unit> {
+        framerConfig.validate().onFailure { return Result.failure(it) }
+
+        try {
+            require(requestTimeout.isFinite()) { "Timeout must be finite" }
+            require(requestTimeout.isPositive()) { "Timeout must be positive" }
+
+            require(channelConnectTimeout.isFinite()) { "Timeout must be finite" }
+            require(channelConnectTimeout.isPositive()) { "Timeout must be positive" }
+
+            require(socketConnectTimeout.isFinite()) { "Timeout must be finite" }
+            require(socketConnectTimeout.isPositive()) { "Timeout must be positive" }
+
+            require(socketAwaitTimeout.isFinite()) { "Timeout must be finite" }
+            require(socketAwaitTimeout.isPositive()) { "Timeout must be positive" }
+
+            require(channelSocketAwaitTimeout.isFinite()) { "Timeout must be finite" }
+            require(channelSocketAwaitTimeout.isPositive()) { "Timeout must be positive" }
+
+            require(maxPendingRequestsPerConnection > 0u && maxPendingRequestsPerConnection <= 65535u) { "Requests limit must be in range from 1 to 65535" }
+            require(maxChannelHandlersInFlight > 0u && maxChannelHandlersInFlight <= 65535u) { "Channel handlers limit must be in range from 1 to 65535" }
+            require(maxConnections > 0u && maxConnections <= 65535u) { "Connections limit must be in range from 1 to 65535" }
+        } catch (e: Exception) {
+            return Result.failure(e)
+        }
+        return Result.success(Unit)
+    }
+}
