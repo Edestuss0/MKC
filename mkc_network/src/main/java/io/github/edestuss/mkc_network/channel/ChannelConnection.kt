@@ -9,10 +9,13 @@ import io.github.edestuss.mkc_network.channel.ConnectionState
 import io.github.edestuss.mkc_network.channel.initDispatcherJob
 import io.github.edestuss.mkc_network.channel.initReaderJob
 import io.github.edestuss.mkc_network.transport.Connection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -27,7 +30,7 @@ import kotlin.time.Duration
 internal class ChannelConnection(
     socket: Socket,
     codec: MkcCodec,
-    awaitConfig: Duration,
+    idleTimeout: Duration,
     scope: CoroutineScope,
     proxy: Proxy?,
     targetAddress: InetSocketAddress,
@@ -36,20 +39,17 @@ internal class ChannelConnection(
     val onChannelCallback: suspend (response: Response) -> Result<Unit>,
     val id: Int,
     maxHandlersInFlight: UInt,
+    channelQueueCapacity: UInt,
     val onCallbackFailure: (Response, Throwable) -> Unit,
-) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress) {
+) : Connection(socket, codec, idleTimeout, scope, proxy, targetAddress) {
     private var readerJob: Job? = null
-    private val messages = Channel<Response>(maxHandlersInFlight.toInt())
-    private var dispatcherJob: Job = initDispatcherJob(
-        scope = scope,
-        messages = messages,
-        onChannelCallback = onChannelCallback,
-        onCallbackFailure = onCallbackFailure
-    )
-
+    private val messages = Channel<Response>(channelQueueCapacity.toInt())
+    private var dispatcherJob: Job? = null
     @OptIn(ExperimentalAtomicApi::class)
     private val connectionState = AtomicReference(ConnectionState.Created)
     private val handshakeDeferred: CompletableDeferred<Response> = CompletableDeferred()
+    private val callbacksSemaphore = Semaphore(maxHandlersInFlight.toInt())
+    private val callbacks = mutableListOf<Job>()
 
     @OptIn(ExperimentalAtomicApi::class)
     suspend fun connect(request: Request): Result<Response> {
@@ -60,7 +60,6 @@ internal class ChannelConnection(
             return Result.failure(IllegalArgumentException("Invalid opcode"))
         }
         if (!connectionState.compareAndSet(ConnectionState.Created, ConnectionState.Connecting)) {
-            close()
             return Result.failure(IllegalStateException("Connection state isn't Created"))
         }
         readerJob = initReaderJob(
@@ -74,30 +73,41 @@ internal class ChannelConnection(
             initCancelJob = { initCancelJob() },
             close = { close() }
         )
-        write(request).onFailure {
-            close()
-            return Result.failure(it)
-        }
-        val result: Response? = withTimeoutOrNull(connectTimeout) {
-            return@withTimeoutOrNull handshakeDeferred.await()
-        }
-        if (result == null) {
-            close()
-            return Result.failure(TimeoutException("Channel connect timeout"))
-        } else if (result.headers.opcode != ResponseOpcode.ChannelConnected) {
-            close()
-            return Result.failure(IOException("Cannot connect to channel"))
-        } else {
-            if (!connectionState.compareAndSet(
+        try {
+            write(request).getOrElse { throw it }
+
+            val response = withTimeoutOrNull(connectTimeout) {
+                handshakeDeferred.await()
+            } ?: throw TimeoutException("Channel connect timeout")
+
+            if (response.headers.opcode != ResponseOpcode.ChannelConnected) {
+                throw IOException("Server rejected channel connection")
+            }
+
+            check(
+                connectionState.compareAndSet(
                     ConnectionState.Connecting,
-                    ConnectionState.Connected,
+                    ConnectionState.Connected
                 )
             ) {
-                return Result.failure(
-                    IllegalStateException("Connection is already connected or closed")
-                )
+                "Connection was closed during handshake"
             }
-            return Result.success(result)
+
+            dispatcherJob = initDispatcherJob(
+                scope = scope,
+                messages = messages,
+                onChannelCallback = onChannelCallback,
+                onCallbackFailure = onCallbackFailure,
+                callbacks = callbacks,
+                semaphore = callbacksSemaphore
+            )
+
+            return Result.success(response)
+        } catch (e: CancellationException) {
+            close()
+            throw e
+        } catch (e: Exception) {
+            return Result.failure(e)
         }
     }
 
@@ -109,16 +119,17 @@ internal class ChannelConnection(
         return write(request)
     }
 
-    @Synchronized
     @OptIn(ExperimentalAtomicApi::class)
-    override fun close() {
+    override fun onCloseAction() {
         connectionState.store(ConnectionState.Closing)
-        cancelJob?.cancel()
         readerJob?.cancel()
-        dispatcherJob.cancel()
+        dispatcherJob?.cancel()
         messages.close()
-        if (!socket.isClosed) {
-            socket.close()
+        callbacks.forEach {
+            it.cancel(
+                "Job has been canceled by connection",
+                IOException("Connection closed")
+            )
         }
         connectionState.store(ConnectionState.Closed)
         onClose(this)

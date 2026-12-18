@@ -3,9 +3,12 @@ package io.github.edestuss.mkc_network.channel
 import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.cancellation.CancellationException
 
 internal fun initDispatcherJob(
@@ -13,6 +16,8 @@ internal fun initDispatcherJob(
     messages: Channel<Response>,
     onChannelCallback: suspend (Response) -> Result<Unit>,
     onCallbackFailure: (Response, Throwable) -> Unit,
+    callbacks: MutableList<Job>,
+    semaphore: Semaphore
 ): Job {
     return scope.launch {
         for (response in messages) {
@@ -24,9 +29,20 @@ internal fun initDispatcherJob(
             }
 
             try {
-                onChannelCallback(response).onFailure {
-                    onCallbackFailure(response, it)
-                }
+                callbacks.add(scope.launch {
+                    withContext(Dispatchers.IO) {
+                        semaphore.acquire()
+                        try {
+                            onChannelCallback(response).onFailure {
+                                onCallbackFailure(response, it)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } finally {
+                            semaphore.release()
+                        }
+                    }
+                })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

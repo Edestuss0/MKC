@@ -11,12 +11,13 @@ data class MkcConfig(
     val requestTimeout: Duration = 10.seconds,
     val channelConnectTimeout: Duration = 5.seconds,
     val socketConnectTimeout: Duration = 5.seconds,
-    val socketAwaitTimeout: Duration = 5.minutes,
-    val channelSocketAwaitTimeout: Duration = 10.minutes,
+    val socketIdleTimeout: Duration = 5.minutes,
+    val channelIdleTimeout: Duration = 10.minutes,
     val defaultProxy: Proxy? = null,
     val maxPendingRequestsPerConnection: UInt = 1024u,
     val maxChannelHandlersInFlight: UInt = 1024u,
     val maxConnections: UInt = 512u,
+    val channelQueueCapacity: UInt = 65535u
 ) {
     fun validate(): Result<Unit> {
         framerConfig.validate().onFailure { return Result.failure(it) }
@@ -31,15 +32,16 @@ data class MkcConfig(
             require(socketConnectTimeout.isFinite()) { "Timeout must be finite" }
             require(socketConnectTimeout.isPositive()) { "Timeout must be positive" }
 
-            require(socketAwaitTimeout.isFinite()) { "Timeout must be finite" }
-            require(socketAwaitTimeout.isPositive()) { "Timeout must be positive" }
+            require(socketIdleTimeout.isFinite()) { "Timeout must be finite" }
+            require(socketIdleTimeout.isPositive()) { "Timeout must be positive" }
 
-            require(channelSocketAwaitTimeout.isFinite()) { "Timeout must be finite" }
-            require(channelSocketAwaitTimeout.isPositive()) { "Timeout must be positive" }
+            require(channelIdleTimeout.isFinite()) { "Timeout must be finite" }
+            require(channelIdleTimeout.isPositive()) { "Timeout must be positive" }
 
             require(maxPendingRequestsPerConnection > 0u && maxPendingRequestsPerConnection <= 65535u) { "Requests limit must be in range from 1 to 65535" }
             require(maxChannelHandlersInFlight > 0u && maxChannelHandlersInFlight <= 65535u) { "Channel handlers limit must be in range from 1 to 65535" }
             require(maxConnections > 0u && maxConnections <= 65535u) { "Connections limit must be in range from 1 to 65535" }
+            require(channelQueueCapacity > 0u && channelQueueCapacity <= 1048576u) { "Channel queue capacity must be in range from 1 to 1048576" }
         } catch (e: Exception) {
             return Result.failure(e)
         }

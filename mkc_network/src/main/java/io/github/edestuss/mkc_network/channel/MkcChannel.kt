@@ -9,8 +9,8 @@ import kotlinx.coroutines.withContext
 
 class MkcChannel internal constructor(
     val id: Int,
-    val engine: MkcEngine,
-    internal val connection: ChannelConnection,
+    private val engine: MkcEngine,
+    private val connection: ChannelConnection,
 ) : AutoCloseable {
 
     override fun close() {

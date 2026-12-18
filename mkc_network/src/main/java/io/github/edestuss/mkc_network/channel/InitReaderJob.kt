@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import java.io.IOException
 import java.io.InputStream
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -34,7 +35,9 @@ internal fun initReaderJob(
             val readBuffer = ByteBuffer.wrap(buffer)
             while (socket.isConnected && !socket.isClosed) {
                 val count = input.read(buffer)
-                if (count == -1) break
+                if (count == -1) {
+                    throw IOException("Server closed connection")
+                }
                 if (count == 0) continue
                 initCancelJob()
 
@@ -45,7 +48,7 @@ internal fun initReaderJob(
 
                 for (response in decodedResponses) {
                     if (response.headers.version != MMA_VERSION.toUByte()) {
-                        (IllegalArgumentException("Invalid MMA version")).printStackTrace()
+                        throw IllegalArgumentException("Invalid MMA version")
                     } else if (response.headers.reqId == handshakeReqId) {
                         handshakeDeferred.complete(response)
                     } else {
@@ -57,6 +60,7 @@ internal fun initReaderJob(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            handshakeDeferred.completeExceptionally(e)
             if (!socket.isClosed) {
                 e.printStackTrace()
             }

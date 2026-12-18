@@ -10,12 +10,15 @@ import kotlinx.coroutines.launch
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration
 
+@OptIn(ExperimentalAtomicApi::class)
 internal open class Connection(
     val socket: Socket,
     val codec: MkcCodec,
-    val awaitConfig: Duration,
+    val idleTimeout: Duration,
     val scope: CoroutineScope,
     val proxy: Proxy?,
     val targetAddress: InetSocketAddress,
@@ -23,45 +26,57 @@ internal open class Connection(
     protected val input = socket.getInputStream()
     protected val output = socket.getOutputStream()
     protected var cancelJob: Job? = null
+    protected val isClosed = AtomicBoolean(false)
+    private val writeLock = Any()
 
     @Synchronized
     open fun initCancelJob() {
         cancelJob?.cancel()
         cancelJob = scope.launch {
-            delay(awaitConfig)
+            delay(idleTimeout)
             close()
         }
     }
 
     @Synchronized
     protected fun write(request: Request): Result<Unit> {
-        if (socket.isClosed) {
-            return Result.failure(IllegalStateException("Socket is closed"))
-        }
+        synchronized(writeLock) {
+            if (socket.isClosed || isClosed.load()) {
+                return Result.failure(IllegalStateException("Socket is closed"))
+            }
 
-        if (request.headers.version != MMA_VERSION.toUByte()) {
-            return Result.failure(IllegalArgumentException("Invalid MMA version"))
-        }
+            if (request.headers.version != MMA_VERSION.toUByte()) {
+                return Result.failure(IllegalArgumentException("Invalid MMA version"))
+            }
 
-        val frame = runCatching { codec.encodeRequest(request) }.getOrElse {
-            return Result.failure(it)
-        }
+            val frame = runCatching { codec.encodeRequest(request) }.getOrElse {
+                return Result.failure(it)
+            }
 
-        try {
-            output.write(frame)
-            initCancelJob()
-        } catch (e: Exception) {
-            close()
-            return Result.failure(e)
+            try {
+                output.write(frame)
+                initCancelJob()
+            } catch (e: Exception) {
+                close()
+                return Result.failure(e)
+            }
+            return Result.success(Unit)
         }
-        return Result.success(Unit)
     }
 
-    @Synchronized
     open fun close() {
+        onCloseAction()
+        if (!isClosed.compareAndSet(false, true)) return
+        onCloseAction()
         cancelJob?.cancel()
-        if (!socket.isClosed) {
+        runCatching {
             socket.close()
         }
     }
+
+    open fun onCloseAction() {
+        TODO("MUST OVERRIDE")
+    }
+
+
 }

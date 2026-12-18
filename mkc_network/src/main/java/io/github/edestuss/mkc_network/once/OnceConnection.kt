@@ -19,7 +19,6 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration
 
@@ -27,21 +26,20 @@ import kotlin.time.Duration
 internal class OnceConnection(
     socket: Socket,
     codec: MkcCodec,
-    awaitConfig: Duration,
+    idleTimeout: Duration,
     scope: CoroutineScope,
     proxy: Proxy?,
     targetAddress: InetSocketAddress,
     val onClose: (OnceConnection) -> Unit,
     val requestTimeout: Duration,
     val maxPending: UInt
-) : Connection(socket, codec, awaitConfig, scope, proxy, targetAddress) {
+) : Connection(socket, codec, idleTimeout, scope, proxy, targetAddress) {
     private val responses = ConcurrentHashMap<UInt, CompletableDeferred<Response>>()
 
-    @OptIn(ExperimentalAtomicApi::class)
-    private val closed = AtomicBoolean(false)
     private var readerJob: Job? = null
     private var globalReqId = AtomicInteger(1)
     private val requestsSemaphore = Semaphore(maxPending.toInt())
+    private val deferredLock = Any()
 
     fun start(): Result<Unit> {
         try {
@@ -52,7 +50,7 @@ internal class OnceConnection(
                 responseDecoder = codec.newResponseStreamDecoder(),
                 input = input,
                 initCancelJob = { initCancelJob() },
-                closed = closed,
+                closed = isClosed,
                 responses = responses,
                 close = { close() }
             )
@@ -65,21 +63,21 @@ internal class OnceConnection(
 
     suspend fun request(req: Request): Result<Response> {
         requestsSemaphore.acquire()
-        if (closed.load()) {
+        if (isClosed.load()) {
             requestsSemaphore.release()
             return Result.failure(IllegalStateException("Connection is closed"))
         }
         val request =
             req.copy(headers = req.headers.copy(reqId = globalReqId.getAndIncrement().toUInt()))
         val reqId = request.headers.reqId
-        val deferred = CompletableDeferred<Response>()
+        val deferred = synchronized(deferredLock) { CompletableDeferred<Response>() }
 
-        if (responses.putIfAbsent(reqId, deferred) != null) {
-            requestsSemaphore.release()
-            return Result.failure(IllegalStateException("Request with reqId $reqId is already pending"))
-        }
 
         return try {
+            if (responses.putIfAbsent(reqId, deferred) != null) {
+                requestsSemaphore.release()
+                return Result.failure(IllegalStateException("Request with reqId $reqId is already pending"))
+            }
             write(request).onFailure {
                 responses.remove(reqId, deferred)
                 return Result.failure(it)
@@ -109,20 +107,11 @@ internal class OnceConnection(
         responses.clear()
     }
 
-    @Synchronized
-    override fun close() {
-        if (!closed.compareAndSet(false, true)) {
-            return
+    override fun onCloseAction() {
+        synchronized(deferredLock) {
+            readerJob?.cancel()
+            failPendingRequests(IOException("Connection closed"))
+            onClose(this)
         }
-        cancelJob?.cancel()
-        readerJob?.cancel()
-        if (!socket.isClosed) {
-            socket.close()
-        }
-
-        failPendingRequests(IOException("Connection closed"))
-
-        closed.store(true)
-        onClose(this)
     }
 }

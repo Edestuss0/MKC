@@ -9,7 +9,9 @@ import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
 import io.github.edestuss.mkc_network.channel.MkcChannel
+import io.github.edestuss.mkc_network.transport.connectTcpSocket
 import io.github.edestuss.mkc_network.transport.openTcpSocket
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,20 +20,26 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import java.io.IOException
-import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-enum class EngineState {
+internal enum class EngineState {
     Running, Closing, Closed
 }
+
+internal data class OnceConnectionKey(
+    val host: String,
+    val port: Int,
+    val proxy: Proxy?
+)
 
 class MkcEngine private constructor(
     val config: MkcConfig
 ) : AutoCloseable {
-    private var onceConnections = ConcurrentHashMap.newKeySet<OnceConnection>()
+    private var onceConnections = ConcurrentHashMap<OnceConnectionKey, OnceConnection>()
     private var channelConnections = ConcurrentHashMap<Int, MkcChannel>()
     private var codec: MkcCodec = MkcCodec(config.framerConfig)
     private var channelCallbacks = ConcurrentHashMap<String, ChannelCallback>()
@@ -48,6 +56,7 @@ class MkcEngine private constructor(
     val isClosed: Boolean
         get() = engineState.get() != EngineState.Running
     private val connectionSlots = Semaphore(config.maxConnections.toInt())
+    private val sockets = mutableListOf<Socket>()
 
     private fun acquireConnectionSlot(): Boolean =
         connectionSlots.tryAcquire()
@@ -91,6 +100,8 @@ class MkcEngine private constructor(
         try {
             callback.invoke(response)
             return Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             return Result.failure(e)
         }
@@ -104,26 +115,41 @@ class MkcEngine private constructor(
             return Result.failure(IllegalStateException("Too many opened sockets"))
         }
 
-        val (socket, address) = openTcpSocket(
+        val socket = openTcpSocket(proxy ?: config.defaultProxy)
+        if (isRunning) {
+            sockets.add(socket)
+        } else {
+            socket.close()
+            return Result.failure(IllegalStateException("Cannot create socket while client isn't running"))
+        }
+        val address = connectTcpSocket(
+            socket,
             host,
             port,
-            proxy ?: config.defaultProxy,
             config.socketConnectTimeout
         ).getOrElse { return Result.failure(it) }
 
         val connection = OnceConnection(
             socket,
             codec,
-            config.socketAwaitTimeout,
+            config.socketIdleTimeout,
             scope,
             proxy ?: config.defaultProxy,
             address,
-            { onceConnections.remove(it); releaseConnectionSlot() },
+            {
+                onceConnections.remove(
+                    OnceConnectionKey(
+                        host,
+                        port,
+                        it.proxy
+                    )
+                ); releaseConnectionSlot()
+            },
             config.requestTimeout,
             config.maxPendingRequestsPerConnection
         )
         connection.start().getOrElse { connection.close(); return Result.failure(it); }
-        onceConnections.add(connection)
+        onceConnections[OnceConnectionKey(host, port, connection.proxy)] = connection
         return Result.success(connection)
     }
 
@@ -136,10 +162,8 @@ class MkcEngine private constructor(
                 return@withContext Result.failure(IllegalArgumentException("Request opcode must be Once"))
             }
             val effectiveProxy = proxy ?: config.defaultProxy
-            val foundConn: OnceConnection? = onceConnections.firstOrNull {
-                        it.targetAddress == InetSocketAddress(host, port) &&
-                                (it.proxy == effectiveProxy) && it.socket.isConnected && !it.socket.isClosed
-            }
+            val key = OnceConnectionKey(host, port, effectiveProxy)
+            val foundConn: OnceConnection? = onceConnections[key]
 
             val connection: OnceConnection =
                 (foundConn ?: openOnceSocket(
@@ -170,10 +194,17 @@ class MkcEngine private constructor(
                 return@withContext Result.failure(IllegalArgumentException("Request doesn't match channel connect requirements"))
             }
 
-            val (socket, address) = openTcpSocket(
+            val socket = openTcpSocket(proxy ?: config.defaultProxy)
+            if (isRunning) {
+                sockets.add(socket)
+            } else {
+                socket.close()
+                return@withContext Result.failure(IllegalStateException("Cannot create socket while client isn't running"))
+            }
+            val address = connectTcpSocket(
+                socket,
                 host,
                 port,
-                proxy ?: config.defaultProxy,
                 config.socketConnectTimeout
             ).getOrElse { return@withContext Result.failure(it) }
 
@@ -181,7 +212,7 @@ class MkcEngine private constructor(
             val connection = ChannelConnection(
                 socket,
                 codec,
-                config.channelSocketAwaitTimeout,
+                config.channelIdleTimeout,
                 scope,
                 proxy ?: config.defaultProxy,
                 address,
@@ -189,7 +220,8 @@ class MkcEngine private constructor(
                 config.channelConnectTimeout,
                 onChannelCallback = { response -> channelCallback(response) },
                 id,
-                config.maxChannelHandlersInFlight,
+                maxHandlersInFlight = config.maxChannelHandlersInFlight,
+                channelQueueCapacity = config.channelQueueCapacity,
                 { _, e ->
                     e.printStackTrace()
                 }
@@ -222,9 +254,11 @@ class MkcEngine private constructor(
             return
         }
         channelConnections.forEach { it.value.close() }
-        onceConnections.forEach { it.close() }
+        onceConnections.forEach { it.value.close() }
         onceConnections.clear()
         channelConnections.clear()
+        sockets.forEach { it.close() }
+        sockets.clear()
         job.cancel()
         scope.cancel()
         engineState.set(EngineState.Closed)
