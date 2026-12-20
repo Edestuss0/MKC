@@ -27,7 +27,7 @@ internal fun connectTcpSocket(
     socket: Socket,
     host: String,
     port: Int,
-    connectTimeout: Duration
+    connectTimeout: Duration,
 ): Result<InetSocketAddress> {
     if (port <= 0 || port > 65535) {
         return Result.failure(IllegalArgumentException("Port must be in range from 1 to 65535"))

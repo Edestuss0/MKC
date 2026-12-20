@@ -6,6 +6,10 @@ import io.github.edestuss.mkc_core.commands.request.RequestOpcode
 import io.github.edestuss.mkc_core.options.OptionsBuilder
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
+import io.github.edestuss.mkc_network.config.MkcTlsConfig
+import io.github.edestuss.mkc_network.transport.connectTcpSocket
+import io.github.edestuss.mkc_network.transport.connectTlsSocket
+import io.github.edestuss.mkc_network.transport.openTcpSocket
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
@@ -81,7 +85,12 @@ class MkcEngineTest {
         )
         val response2 = engine.once("127.0.0.1", 8080, request2)
 
+        val raw = openTcpSocket(null)
+        val conf = MkcTlsConfig()
+        connectTcpSocket(raw, "tls-v1-2.badssl.com", 1012, 10.seconds).getOrThrow()
+        val tls = connectTlsSocket(raw, "tls-v1-2.badssl.com", 1012, conf)
 
+        assert(tls.isSuccess)
         assert(connect)
         assert(send)
         assert(request.payload.contentEquals(response.getOrThrow().payload))

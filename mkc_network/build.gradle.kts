@@ -11,7 +11,7 @@ android {
     defaultConfig {
         minSdk = 25
 
-        testInstrumentationRunner = "android.support.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
@@ -21,12 +21,15 @@ android {
 }
 
 dependencies {
-    implementation(libs.appcompat.v7)
     implementation(project(":mkc_core"))
     implementation(project(":mkc_codec"))
-    testImplementation(libs.junit)
-    androidTestImplementation(libs.espresso.core)
-    androidTestImplementation(libs.runner)
+
     implementation(libs.kotlinx.coroutines.android)
+
+    testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core-ktx:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

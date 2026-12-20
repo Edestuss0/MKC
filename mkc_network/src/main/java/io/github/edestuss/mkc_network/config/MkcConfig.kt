@@ -1,6 +1,7 @@
 package io.github.edestuss.mkc_network
 
 import io.github.edestuss.mkc_codec.MkcFramerConfig
+import io.github.edestuss.mkc_network.config.MkcTlsConfig
 import java.net.Proxy
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -17,10 +18,13 @@ data class MkcConfig(
     val maxPendingRequestsPerConnection: UInt = 1024u,
     val maxChannelHandlersInFlight: UInt = 1024u,
     val maxConnections: UInt = 512u,
-    val channelQueueCapacity: UInt = 65535u
+    val channelQueueCapacity: UInt = 65535u,
+    val TlsConfig: MkcTlsConfig = MkcTlsConfig(),
+    val TlsByDefault: Boolean = false,
 ) {
     fun validate(): Result<Unit> {
         framerConfig.validate().onFailure { return Result.failure(it) }
+        TlsConfig.validate().getOrElse { return Result.failure(it) }
 
         try {
             require(requestTimeout.isFinite()) { "Timeout must be finite" }

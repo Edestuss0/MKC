@@ -10,6 +10,7 @@ import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
 import io.github.edestuss.mkc_network.channel.MkcChannel
 import io.github.edestuss.mkc_network.transport.connectTcpSocket
+import io.github.edestuss.mkc_network.transport.connectTlsSocket
 import io.github.edestuss.mkc_network.transport.openTcpSocket
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
@@ -107,7 +108,12 @@ class MkcEngine private constructor(
         }
     }
 
-    private fun openOnceSocket(host: String, port: Int, proxy: Proxy?): Result<OnceConnection> {
+    private suspend fun openOnceSocket(
+        host: String,
+        port: Int,
+        proxy: Proxy?,
+        tls: Boolean
+    ): Result<OnceConnection> {
         if (!isRunning) {
             return Result.failure(IllegalStateException("Engine isn't running"))
         }
@@ -115,19 +121,35 @@ class MkcEngine private constructor(
             return Result.failure(IllegalStateException("Too many opened sockets"))
         }
 
-        val socket = openTcpSocket(proxy ?: config.defaultProxy)
+        val rawSocket = openTcpSocket(proxy ?: config.defaultProxy)
         if (isRunning) {
-            sockets.add(socket)
+            if (!tls) {
+                sockets.add(rawSocket)
+            }
         } else {
-            socket.close()
+            withContext(Dispatchers.IO) {
+                rawSocket.close()
+            }
             return Result.failure(IllegalStateException("Cannot create socket while client isn't running"))
         }
         val address = connectTcpSocket(
-            socket,
+            rawSocket,
             host,
             port,
             config.socketConnectTimeout
         ).getOrElse { return Result.failure(it) }
+        val socket = if (!tls) {
+            rawSocket
+        } else {
+            val tls = connectTlsSocket(
+                rawSocket,
+                host,
+                port,
+                config.TlsConfig
+            ).getOrElse { return Result.failure(it) }
+            sockets.add(tls)
+            tls
+        }
 
         val connection = OnceConnection(
             socket,
@@ -153,7 +175,13 @@ class MkcEngine private constructor(
         return Result.success(connection)
     }
 
-    suspend fun once(host: String, port: Int, request: Request, proxy: Proxy? = null): Result<Response> {
+    suspend fun once(
+        host: String,
+        port: Int,
+        request: Request,
+        proxy: Proxy? = null,
+        tls: Boolean = config.TlsByDefault
+    ): Result<Response> {
         return withContext(Dispatchers.IO) {
             if (!isRunning) {
                 return@withContext Result.failure(IllegalStateException("Engine isn't running"))
@@ -169,7 +197,8 @@ class MkcEngine private constructor(
                 (foundConn ?: openOnceSocket(
                     host,
                     port,
-                    proxy
+                    proxy,
+                    tls
                 ).getOrElse { return@withContext Result.failure(it) })
 
             val response = connection.request(request)
@@ -181,7 +210,8 @@ class MkcEngine private constructor(
         host: String,
         port: Int,
         request: Request,
-        proxy: Proxy? = null
+        proxy: Proxy? = null,
+        tls: Boolean = config.TlsByDefault
     ): Result<Pair<Response, MkcChannel>> {
         return withContext(Dispatchers.IO) {
             if (!isRunning) {
@@ -194,19 +224,35 @@ class MkcEngine private constructor(
                 return@withContext Result.failure(IllegalArgumentException("Request doesn't match channel connect requirements"))
             }
 
-            val socket = openTcpSocket(proxy ?: config.defaultProxy)
+            val rawSocket = openTcpSocket(proxy ?: config.defaultProxy)
             if (isRunning) {
-                sockets.add(socket)
+                if (!tls) {
+                    sockets.add(rawSocket)
+                }
             } else {
-                socket.close()
+                withContext(Dispatchers.IO) {
+                    rawSocket.close()
+                }
                 return@withContext Result.failure(IllegalStateException("Cannot create socket while client isn't running"))
             }
             val address = connectTcpSocket(
-                socket,
+                rawSocket,
                 host,
                 port,
                 config.socketConnectTimeout
             ).getOrElse { return@withContext Result.failure(it) }
+            val socket = if (!tls) {
+                rawSocket
+            } else {
+                val tls = connectTlsSocket(
+                    rawSocket,
+                    host,
+                    port,
+                    config.TlsConfig
+                ).getOrElse { return@withContext Result.failure(it) }
+                sockets.add(tls)
+                tls
+            }
 
             val id = channelCounter.getAndIncrement()
             val connection = ChannelConnection(
