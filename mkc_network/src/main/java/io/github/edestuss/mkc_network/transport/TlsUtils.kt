@@ -3,13 +3,16 @@ package io.github.edestuss.mkc_network.transport
 import io.github.edestuss.mkc_network.config.MkcTlsConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.Socket
+import java.net.SocketTimeoutException
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
+import kotlin.coroutines.cancellation.CancellationException
 
 internal suspend fun connectTlsSocket(
     socket: Socket,
@@ -46,23 +49,36 @@ internal suspend fun connectTlsSocket(
         parameters.endpointIdentificationAlgorithm = "HTTPS"
         tlsSocket.sslParameters = parameters
 
-        val handshakeJob = async(Dispatchers.IO) {
-            tlsSocket.startHandshake()
+        val handshakeCompleted = supervisorScope {
+            val handshakeJob = async(Dispatchers.IO) {
+                tlsSocket.startHandshake()
+            }
+
+            try {
+                withTimeoutOrNull(config.handshakeTimeout) {
+                    handshakeJob.await()
+                } != null
+            } finally {
+                if (!handshakeJob.isCompleted) {
+                    runCatching {
+                        tlsSocket.close()
+                    }
+
+                    handshakeJob.cancel()
+                }
+            }
         }
 
-        runCatching {
-            withTimeout(config.handshakeTimeout) {
-                handshakeJob.await()
-            }
-        }.getOrElse {
-            runCatching {
-                tlsSocket.close()
-            }
-            handshakeJob.cancel()
-            throw it
+        if (!handshakeCompleted) {
+            throw SocketTimeoutException("TLS handshake timed out")
         }
 
         return@withContext Result.success(tlsSocket)
+    } catch (e: CancellationException) {
+        runCatching {
+            tlsSocket.close()
+        }
+        throw e
     } catch (e: Throwable) {
         runCatching {
             tlsSocket.close()

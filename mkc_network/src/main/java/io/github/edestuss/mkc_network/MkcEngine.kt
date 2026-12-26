@@ -18,7 +18,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.Proxy
@@ -59,6 +61,8 @@ class MkcEngine private constructor(
         get() = engineState.get() != EngineState.Running
     private val connectionSlots = Semaphore(config.maxConnections.toInt())
     private val sockets = mutableListOf<Socket>()
+    private val onceConnectionCreationLocks =
+        ConcurrentHashMap<OnceConnectionKey, Mutex>()
 
     private fun acquireConnectionSlot(): Boolean =
         connectionSlots.tryAcquire()
@@ -166,7 +170,7 @@ class MkcEngine private constructor(
                         port,
                         it.proxy,
                         tls
-                    )
+                    ), it
                 ); releaseConnectionSlot()
             },
             config.requestTimeout,
@@ -193,18 +197,32 @@ class MkcEngine private constructor(
             }
             val effectiveProxy = proxy ?: config.defaultProxy
             val key = OnceConnectionKey(host, port, effectiveProxy, tls)
-            val foundConn: OnceConnection? = onceConnections[key]
+            val connectionResult = onceConnectionCreationLocks
+                .computeIfAbsent(key) { Mutex() }
+                .withLock {
+                    val existing = onceConnections[key]
 
-            val connection: OnceConnection =
-                (foundConn ?: openOnceSocket(
-                    host,
-                    port,
-                    proxy,
-                    tls
-                ).getOrElse { return@withContext Result.failure(it) })
+                    if (existing != null && !existing.isConnectionClosed()) {
+                        Result.success(existing)
+                    } else {
+                        if (existing != null) {
+                            onceConnections.remove(key, existing)
+                        }
 
-            val response = connection.request(request)
-            return@withContext response
+                        openOnceSocket(
+                            host = host,
+                            port = port,
+                            proxy = proxy,
+                            tls = tls
+                        )
+                    }
+                }
+
+            val connection = connectionResult.getOrElse {
+                return@withContext Result.failure(it)
+            }
+
+            return@withContext connection.request(request)
         }
     }
 

@@ -38,6 +38,9 @@ internal open class Connection(
         }
     }
 
+    fun isConnectionClosed(): Boolean =
+        isClosed.load()
+
     @Synchronized
     protected fun write(request: Request): Result<Unit> {
         synchronized(writeLock) {
@@ -65,7 +68,6 @@ internal open class Connection(
     }
 
     open fun close() {
-        onCloseAction()
         if (!isClosed.compareAndSet(false, true)) return
         onCloseAction()
         cancelJob?.cancel()
