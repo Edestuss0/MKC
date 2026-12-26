@@ -29,7 +29,7 @@ internal fun initDispatcherJob(
             }
 
             try {
-                callbacks.add(scope.launch {
+                val job = scope.launch {
                     withContext(Dispatchers.IO) {
                         semaphore.acquire()
                         try {
@@ -42,7 +42,11 @@ internal fun initDispatcherJob(
                             semaphore.release()
                         }
                     }
-                })
+                }
+                job.invokeOnCompletion {
+                    callbacks.remove(job)
+                }
+                callbacks.add(job)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

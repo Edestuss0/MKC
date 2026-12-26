@@ -19,12 +19,12 @@ data class MkcConfig(
     val maxChannelHandlersInFlight: UInt = 1024u,
     val maxConnections: UInt = 512u,
     val channelQueueCapacity: UInt = 65535u,
-    val TlsConfig: MkcTlsConfig = MkcTlsConfig(),
-    val TlsByDefault: Boolean = false,
+    val tlsConfig: MkcTlsConfig = MkcTlsConfig(),
+    val tlsByDefault: Boolean = false,
 ) {
     fun validate(): Result<Unit> {
         framerConfig.validate().onFailure { return Result.failure(it) }
-        TlsConfig.validate().getOrElse { return Result.failure(it) }
+        tlsConfig.validate().getOrElse { return Result.failure(it) }
 
         try {
             require(requestTimeout.isFinite()) { "Timeout must be finite" }

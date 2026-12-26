@@ -34,7 +34,8 @@ internal enum class EngineState {
 internal data class OnceConnectionKey(
     val host: String,
     val port: Int,
-    val proxy: Proxy?
+    val proxy: Proxy?,
+    val tls: Boolean,
 )
 
 class MkcEngine private constructor(
@@ -145,7 +146,7 @@ class MkcEngine private constructor(
                 rawSocket,
                 host,
                 port,
-                config.TlsConfig
+                config.tlsConfig
             ).getOrElse { return Result.failure(it) }
             sockets.add(tls)
             tls
@@ -163,7 +164,8 @@ class MkcEngine private constructor(
                     OnceConnectionKey(
                         host,
                         port,
-                        it.proxy
+                        it.proxy,
+                        tls
                     )
                 ); releaseConnectionSlot()
             },
@@ -171,7 +173,7 @@ class MkcEngine private constructor(
             config.maxPendingRequestsPerConnection
         )
         connection.start().getOrElse { connection.close(); return Result.failure(it); }
-        onceConnections[OnceConnectionKey(host, port, connection.proxy)] = connection
+        onceConnections[OnceConnectionKey(host, port, connection.proxy, tls)] = connection
         return Result.success(connection)
     }
 
@@ -180,7 +182,7 @@ class MkcEngine private constructor(
         port: Int,
         request: Request,
         proxy: Proxy? = null,
-        tls: Boolean = config.TlsByDefault
+        tls: Boolean = config.tlsByDefault
     ): Result<Response> {
         return withContext(Dispatchers.IO) {
             if (!isRunning) {
@@ -190,7 +192,7 @@ class MkcEngine private constructor(
                 return@withContext Result.failure(IllegalArgumentException("Request opcode must be Once"))
             }
             val effectiveProxy = proxy ?: config.defaultProxy
-            val key = OnceConnectionKey(host, port, effectiveProxy)
+            val key = OnceConnectionKey(host, port, effectiveProxy, tls)
             val foundConn: OnceConnection? = onceConnections[key]
 
             val connection: OnceConnection =
@@ -211,7 +213,7 @@ class MkcEngine private constructor(
         port: Int,
         request: Request,
         proxy: Proxy? = null,
-        tls: Boolean = config.TlsByDefault
+        tls: Boolean = config.tlsByDefault
     ): Result<Pair<Response, MkcChannel>> {
         return withContext(Dispatchers.IO) {
             if (!isRunning) {
@@ -248,7 +250,7 @@ class MkcEngine private constructor(
                     rawSocket,
                     host,
                     port,
-                    config.TlsConfig
+                    config.tlsConfig
                 ).getOrElse { return@withContext Result.failure(it) }
                 sockets.add(tls)
                 tls

@@ -75,7 +75,6 @@ internal class OnceConnection(
 
         return try {
             if (responses.putIfAbsent(reqId, deferred) != null) {
-                requestsSemaphore.release()
                 return Result.failure(IllegalStateException("Request with reqId $reqId is already pending"))
             }
             write(request).onFailure {

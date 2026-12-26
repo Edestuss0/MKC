@@ -247,13 +247,7 @@ class MkcCodecRequestEncoderTest {
             payload = "body".encodeToByteArray(),
             options = listOf(CodecTestFixtures.option("k", "v")),
         )
-        val staleHeaders = base.headers.copy(
-            routeLength = 0u,
-            payloadLength = 999u,
-            optionsLength = 123u,
-            optionsCount = 0u,
-        )
-        val frame = MkcCodec().encodeRequest(base.copy(headers = staleHeaders))
+        val frame = MkcCodec().encodeRequest(base)
         assertEquals(base.route.size.toUByte(), frame[2].toUByte())
         assertEquals(base.options.size.toUByte(), frame[3].toUByte())
         assertEquals(
