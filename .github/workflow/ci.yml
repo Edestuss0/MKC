@@ -2,27 +2,28 @@ name: MKC CI
 
 on:
   push:
-    branches: [ master ]
-    tags: [ "v*" ]
+    branches:
+      - master
+    tags:
+      - "v*"
   pull_request:
-    branches: [ master ]
+    branches:
+      - master
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: mkc-ci-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  tests-and-android-library:
-    name: JVM tests and Android library build
+  verify:
+    name: Test and build Android library
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
     steps:
-      - name: Checkout sources
+      - name: Check out source
         uses: actions/checkout@v7
 
       - name: Set up JDK 25
@@ -34,38 +35,90 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install compile SDK and build tools
-        run: sdkmanager "platforms;android-37" "build-tools;36.0.0"
+      - name: Install Android SDK packages
+        run: sdkmanager --install "platforms;android-37" "build-tools;36.0.0"
 
-      - name: Set up Gradle and validate the Wrapper
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: wrapper
 
-      - name: Make the Unix Wrapper executable
+      - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Run core, codec and network JVM tests
+      - name: Run JVM tests
         run: >-
           ./gradlew --no-daemon
           :mkc_core:test
           :mkc_codec:test
           :mkc_network:testDebugUnitTest
 
-      - name: Build Android library variants
+      - name: Assemble release binaries and run lint
         run: >-
           ./gradlew --no-daemon
-          :mkc_network:assembleDebug
           :mkc_network:assembleRelease
           :mkc_network:lintDebug
+          :mkc_core:jar
+          :mkc_codec:jar
 
-      - name: Upload AAR and test reports
+      - name: Package release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-bundle
+          cp mkc_network/build/outputs/aar/mkc_network-release.aar release-bundle/
+          cp mkc_core/build/libs/mkc_core.jar release-bundle/
+          cp mkc_codec/build/libs/mkc_codec.jar release-bundle/
+          (
+            cd release-bundle
+            sha256sum mkc_network-release.aar mkc_core.jar mkc_codec.jar > SHA256SUMS.txt
+            zip -9 "mkc-${GITHUB_REF_NAME}-android.zip" \
+              mkc_network-release.aar \
+              mkc_core.jar \
+              mkc_codec.jar \
+              SHA256SUMS.txt
+          )
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: mkc-release-bundle
+          path: release-bundle/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: mkc-ci-${{ github.sha }}
-          if-no-files-found: warn
+          name: mkc-test-reports
           path: |
-            mkc_network/build/outputs/aar/*.aar
-            mkc_network/build/reports/tests/testDebugUnitTest/**
-            mkc_network/build/reports/lint-results-debug.html
-            mkc_core/build/reports/tests/test/**
-            mkc_codec/build/reports/tests/test/**
+            mkc_core/build/reports/tests/**
+            mkc_codec/build/reports/tests/**
+            mkc_network/build/reports/tests/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: mkc-release-bundle
+          path: release-assets
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: MKC ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: release-assets/*.zip
+          fail_on_unmatched_files: true
