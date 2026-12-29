@@ -23,6 +23,7 @@ android {
 dependencies {
     implementation(project(":mkc_core"))
     implementation(project(":mkc_codec"))
+    implementation(project(":mkc_middleware"))
 
     implementation(libs.kotlinx.coroutines.android)
 

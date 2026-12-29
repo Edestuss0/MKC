@@ -1,19 +1,19 @@
-package io.github.edestuss.mkc_network.middleware
+package io.github.edestuss.mkc_middleware.request
 
 import io.github.edestuss.mkc_core.commands.request.MMA_VERSION
-import io.github.edestuss.mkc_core.commands.response.Response
-import kotlinx.coroutines.CancellationException
+import io.github.edestuss.mkc_core.commands.request.Request
+import kotlin.coroutines.cancellation.CancellationException
 
-internal suspend fun executeResponsePipeline(
-    context: ResponseMiddlewareContext,
-    middlewares: List<ResponseMiddleware>
-): Result<Response> {
-    val original = context.response
+suspend fun executeRequestPipeline(
+    context: RequestMiddlewareContext,
+    middlewares: List<RequestMiddleware>
+): Result<Request> {
+    val original = context.request
     var current = original
 
     middlewares.forEach { middleware ->
         current = try {
-            middleware.intercept(context.copy(response = current))
+            middleware.intercept(context.copy(request = current))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

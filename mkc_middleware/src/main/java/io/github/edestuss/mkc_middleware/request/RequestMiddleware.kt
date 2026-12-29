@@ -1,4 +1,5 @@
-package io.github.edestuss.mkc_network.middleware
+package io.github.edestuss.mkc_middleware.request
+
 
 import io.github.edestuss.mkc_core.commands.request.Request
 

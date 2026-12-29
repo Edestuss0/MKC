@@ -1,4 +1,4 @@
-package io.github.edestuss.mkc_network.middleware
+package io.github.edestuss.mkc_middleware.response
 
 import io.github.edestuss.mkc_core.commands.response.Response
 

@@ -1,4 +1,4 @@
-package io.github.edestuss.mkc_network.middleware
+package io.github.edestuss.mkc_middleware.request
 
 import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.request.RequestOpcode
@@ -10,11 +10,15 @@ data class RequestMiddlewareContext(
     val tls: Boolean,
     val channelId: Int?,
     val request: Request,
-    val opcode: RequestOpcode,
-    val requestId: UInt
 ) {
+    val opcode: RequestOpcode
+        get() = request.headers.opcode
+
+    val requestId: UInt
+        get() = request.headers.reqId
+
     companion object {
-        internal fun build(
+        fun build(
             request: Request,
             address: InetSocketAddress,
             tls: Boolean,
@@ -26,8 +30,6 @@ data class RequestMiddlewareContext(
                 tls = tls,
                 channelId = channelId,
                 request = request,
-                opcode = request.headers.opcode,
-                requestId = request.headers.reqId
             )
         }
     }

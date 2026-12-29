@@ -8,14 +8,14 @@ import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
+import io.github.edestuss.mkc_middleware.MiddlewareRegistry
+import io.github.edestuss.mkc_middleware.request.RequestMiddleware
+import io.github.edestuss.mkc_middleware.request.RequestMiddlewareContext
+import io.github.edestuss.mkc_middleware.request.executeRequestPipeline
+import io.github.edestuss.mkc_middleware.response.ResponseMiddleware
+import io.github.edestuss.mkc_middleware.response.ResponseMiddlewareContext
+import io.github.edestuss.mkc_middleware.response.executeResponsePipeline
 import io.github.edestuss.mkc_network.channel.MkcChannel
-import io.github.edestuss.mkc_network.middleware.MiddlewareRegistry
-import io.github.edestuss.mkc_network.middleware.RequestMiddleware
-import io.github.edestuss.mkc_network.middleware.RequestMiddlewareContext
-import io.github.edestuss.mkc_network.middleware.ResponseMiddleware
-import io.github.edestuss.mkc_network.middleware.ResponseMiddlewareContext
-import io.github.edestuss.mkc_network.middleware.executeRequestPipeline
-import io.github.edestuss.mkc_network.middleware.executeResponsePipeline
 import io.github.edestuss.mkc_network.transport.connectTcpSocket
 import io.github.edestuss.mkc_network.transport.connectTlsSocket
 import io.github.edestuss.mkc_network.transport.openTcpSocket
@@ -91,28 +91,27 @@ class MkcEngine private constructor(
         codec.changeConfig(newConfig)
     }
 
-    fun registerOnceRequestMiddleware(middleware: RequestMiddleware): Result<Unit> {
+    fun registerOnceRequestMiddleware(middleware: RequestMiddleware): Result<AutoCloseable> {
         if (!isRunning) {
             return Result.failure(IllegalStateException("Engine isn't running"))
         }
-        onceRequestMiddlewares.add(middleware)
-        return Result.success(Unit)
+        return Result.success(onceRequestMiddlewares.add(middleware))
     }
 
-    fun registerChannelRequestMiddleware(middleware: RequestMiddleware): Result<Unit> {
+    fun registerChannelRequestMiddleware(middleware: RequestMiddleware): Result<AutoCloseable> {
         if (!isRunning) {
             return Result.failure(IllegalStateException("Engine isn't running"))
         }
-        channelRequestMiddlewares.add(middleware)
-        return Result.success(Unit)
+
+        return Result.success(channelRequestMiddlewares.add(middleware))
     }
 
-    fun registerOnceResponseMiddleware(middleware: ResponseMiddleware): Result<Unit> {
+    fun registerOnceResponseMiddleware(middleware: ResponseMiddleware): Result<AutoCloseable> {
         if (!isRunning) {
             return Result.failure(IllegalStateException("Engine isn't running"))
         }
-        onceResponseMiddlewares.add(middleware)
-        return Result.success(Unit)
+
+        return Result.success(onceResponseMiddlewares.add(middleware))
     }
 
     fun registerChannelCallback(route: String, callback: ChannelCallback): Result<Unit> {
@@ -289,7 +288,7 @@ class MkcEngine private constructor(
     suspend fun registerChannel(
         host: String,
         port: Int,
-        request: Request,
+        req: Request,
         proxy: Proxy? = null,
         tls: Boolean = config.tlsByDefault
     ): Result<Pair<Response, MkcChannel>> {
@@ -297,7 +296,10 @@ class MkcEngine private constructor(
             if (!isRunning) {
                 return@withContext Result.failure(IllegalStateException("Engine isn't running"))
             }
-            if (!request.route.contentEquals(ReservedRoutes.ChannelConnect.displayName().toByteArray()) || request.headers.opcode != RequestOpcode.ChannelConnect) {
+            if (!req.route.contentEquals(
+                    ReservedRoutes.ChannelConnect.displayName().toByteArray()
+                ) || req.headers.opcode != RequestOpcode.ChannelConnect
+            ) {
                 return@withContext Result.failure(IllegalArgumentException("Request doesn't match channel connect requirements"))
             }
             if (!acquireConnectionSlot()) {
@@ -360,6 +362,14 @@ class MkcEngine private constructor(
                 }
             )
 
+            val request = executeRequestPipeline(
+                RequestMiddlewareContext.build(req, address, tls, id),
+                channelRequestMiddlewares.snapshot()
+            ).getOrElse {
+                connection.close()
+                return@withContext Result.failure(it)
+            }
+
             val response = connection.connect(request).getOrElse {
                 connection.close()
                 channelConnections.remove(connection.id)
@@ -374,7 +384,7 @@ class MkcEngine private constructor(
                     onRequestMiddleware = {
                         executeRequestPipeline(
                             context = RequestMiddlewareContext.build(
-                                request,
+                                it,
                                 address,
                                 tls,
                                 id
@@ -400,6 +410,9 @@ class MkcEngine private constructor(
         onceConnections.forEach { it.value.close() }
         onceConnections.clear()
         channelConnections.clear()
+        onceResponseMiddlewares.clear()
+        onceRequestMiddlewares.clear()
+        channelRequestMiddlewares.clear()
         sockets.forEach { it.close() }
         sockets.clear()
         job.cancel()
