@@ -9,6 +9,8 @@ import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
 import io.github.edestuss.mkc_network.channel.MkcChannel
+import io.github.edestuss.mkc_network.middleware.RequestMiddleware
+import io.github.edestuss.mkc_network.middleware.ResponseMiddleware
 import io.github.edestuss.mkc_network.transport.connectTcpSocket
 import io.github.edestuss.mkc_network.transport.connectTlsSocket
 import io.github.edestuss.mkc_network.transport.openTcpSocket
@@ -63,6 +65,9 @@ class MkcEngine private constructor(
     private val sockets = mutableListOf<Socket>()
     private val onceConnectionCreationLocks =
         ConcurrentHashMap<OnceConnectionKey, Mutex>()
+    private val onceRequestMiddlewares = mutableListOf<RequestMiddleware>()
+    private val responseMiddlewares = mutableListOf<ResponseMiddleware>()
+    private val channelRequestMiddlewares = mutableListOf<RequestMiddleware>()
 
     private fun acquireConnectionSlot(): Boolean =
         connectionSlots.tryAcquire()
@@ -78,6 +83,18 @@ class MkcEngine private constructor(
         }
 
         codec.changeConfig(newConfig)
+    }
+
+    fun registerOnceRequestMiddleware(middleware: RequestMiddleware) {
+        onceRequestMiddlewares.add(middleware)
+    }
+
+    fun registerChannelRequestMiddleware(middleware: RequestMiddleware) {
+        channelRequestMiddlewares.add(middleware)
+    }
+
+    fun registerResponseMiddleware(middleware: ResponseMiddleware) {
+        responseMiddlewares.add(middleware)
     }
 
     fun registerChannelCallback(route: String, callback: ChannelCallback): Result<Unit> {
@@ -184,7 +201,7 @@ class MkcEngine private constructor(
     suspend fun once(
         host: String,
         port: Int,
-        request: Request,
+        req: Request,
         proxy: Proxy? = null,
         tls: Boolean = config.tlsByDefault
     ): Result<Response> {
@@ -192,9 +209,11 @@ class MkcEngine private constructor(
             if (!isRunning) {
                 return@withContext Result.failure(IllegalStateException("Engine isn't running"))
             }
-            if (request.headers.opcode != RequestOpcode.Once) {
+            if (req.headers.opcode != RequestOpcode.Once) {
                 return@withContext Result.failure(IllegalArgumentException("Request opcode must be Once"))
             }
+            val request =
+                invokeRequestMiddleware(req).getOrElse { return@withContext Result.failure(it) }
             val effectiveProxy = proxy ?: config.defaultProxy
             val key = OnceConnectionKey(host, port, effectiveProxy, tls)
             val connectionResult = onceConnectionCreationLocks
@@ -222,7 +241,14 @@ class MkcEngine private constructor(
                 return@withContext Result.failure(it)
             }
 
-            return@withContext connection.request(request)
+            connection.request(request).onSuccess {
+                val response = runCatching { invokeResponseMiddleware(it) }.getOrElse {
+                    return@withContext Result.failure(it)
+                }.getOrElse { return@withContext Result.failure(it) }
+                return@withContext Result.success(response)
+            }.onFailure {
+                return@withContext Result.failure(it)
+            }
         }
     }
 
@@ -303,7 +329,8 @@ class MkcEngine private constructor(
                 val channel = MkcChannel(
                     id = id,
                     connection = connection,
-                    engine = this@MkcEngine
+                    engine = this@MkcEngine,
+                    onRequestMiddleware = { invokeRequestMiddleware(it) }
                 )
                 channelConnections.put(id, channel)
                 return@withContext Result.success(response to channel)
@@ -313,6 +340,30 @@ class MkcEngine private constructor(
                 return@withContext Result.failure(IOException("Cannot connect to channel: ${response.payload.contentToString()}"))
             }
         }
+    }
+
+    private fun invokeRequestMiddleware(original: Request): Result<Request> {
+        var request = original
+        if (request.headers.opcode == RequestOpcode.Once) {
+            onceRequestMiddlewares.forEach {
+                request = runCatching { it.invoke(request) }.getOrElse { return Result.failure(it) }
+            }
+        } else {
+            channelRequestMiddlewares.forEach {
+                request = runCatching { it.invoke(request) }.getOrElse { return Result.failure(it) }
+            }
+        }
+
+        return Result.success(request)
+    }
+
+    private fun invokeResponseMiddleware(original: Response): Result<Response> {
+        var response = original
+        responseMiddlewares.forEach {
+            response = runCatching { it.invoke(response) }.getOrElse { return Result.failure(it) }
+        }
+
+        return Result.success(response)
     }
 
     override fun close() {

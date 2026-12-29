@@ -13,10 +13,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.Socket
 import java.nio.ByteBuffer
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.cancellation.CancellationException
 
-@OptIn(ExperimentalAtomicApi::class)
 internal fun initReaderJob(
     socket: Socket,
     scope: CoroutineScope,
