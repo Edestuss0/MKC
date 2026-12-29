@@ -26,6 +26,7 @@ involved.
 - [Requests and options](#requests-and-options)
 - [Persistent channels](#persistent-channels)
 - [TLS](#tls)
+- [Middleware](#middleware)
 - [Framer configuration](#framer-configuration)
 - [Engine configuration](#engine-configuration)
 - [Runtime configuration changes](#runtime-configuration-changes)
@@ -289,6 +290,84 @@ hostname-verification mechanism and does **not** turn the MMA transport into HTT
 When `tlsByDefault` is `false`, TLS can still be selected per call using `tls = true` on `once()` or
 `registerChannel()`. The TLS mode is part of the one-shot connection-pool key, so a plain TCP
 connection is not reused as a TLS connection or vice versa.
+
+## Middleware
+
+Middleware is provided by the `mkc_middleware` module and integrated by `MkcEngine`. The contracts
+are suspendable, so a middleware can perform coroutine-based work such as reading a token from an
+application store. Middleware executes sequentially in registration order. Each item receives the
+request or response returned by the previous item.
+
+`RequestMiddleware` is available for both `Once` requests and channel requests. The channel pipeline
+runs for the initial `ChannelConnect` handshake and for every later `ChannelMessage`. The
+`ResponseMiddleware` pipeline currently runs for responses returned by `MkcEngine.once()` only. It
+does not process the channel handshake response or unsolicited incoming channel messages; those
+messages continue to be delivered through `registerChannelCallback()`.
+
+### Registering request middleware
+
+```kotlin
+import io.github.edestuss.mkc_middleware.request.RequestMiddleware
+
+val authRegistration = engine.registerOnceRequestMiddleware(
+    RequestMiddleware { context ->
+        // context.host, context.port, context.tls, context.channelId,
+        // context.opcode and context.requestId describe this operation.
+        context.request.copy().apply {
+            setOptionString("authorization", "Bearer $accessToken")
+        }
+    }
+).getOrThrow()
+
+try {
+    val response = engine.once(host, port, request).getOrThrow()
+} finally {
+    authRegistration.close()
+}
+```
+
+For persistent channels, register `RequestMiddleware` with
+`registerChannelRequestMiddleware()`. The middleware receives a non-null `channelId` for both the
+handshake and channel messages. It must preserve the opcode, protocol version, and request ID.
+The channel handshake must also retain the reserved `CHANNEL_CONNECT` route.
+
+### Registering response middleware
+
+```kotlin
+import io.github.edestuss.mkc_core.commands.response.Response
+import io.github.edestuss.mkc_middleware.response.ResponseMiddleware
+
+val responseRegistration = engine.registerOnceResponseMiddleware(
+    ResponseMiddleware { context ->
+        val current = context.response
+        Response(
+            headers = current.headers,
+            payload = current.payload,
+            options = current.options,
+            route = current.route,
+        )
+    }
+).getOrThrow()
+```
+
+A response middleware may transform payload, options, or route, but it must preserve response
+opcode,
+protocol version, and request ID. The example above is a pass-through middleware; replace the body
+with the application's response mapping or instrumentation.
+
+### Ordering, failures, and lifecycle
+
+- Registration order is execution order. Middleware B receives the object returned by middleware A.
+- A middleware exception stops that pipeline and is returned as a failed `Result` from the engine
+  operation. Cancellation exceptions are rethrown and are not converted into ordinary failures.
+- Opcode, protocol version, and request ID are validated after every middleware. A violating
+  middleware is rejected before the request is written or the response is returned.
+- Every registration call returns `Result<AutoCloseable>`. Call `close()` on the returned handle to
+  unregister only that middleware. Registrations are also cleared when the engine closes.
+- A pipeline uses a snapshot of the registered middleware list. Adding or removing middleware does
+  not alter a pipeline that is already executing.
+- Middleware is application code: do not block a coroutine thread, log secrets, or put credentials
+  into unprotected payload fields. Use TLS and the application's authentication policy as required.
 
 ## Framer configuration
 

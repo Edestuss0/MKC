@@ -27,6 +27,7 @@ MMA **не является HTTP**. MKC передаёт бинарный про
 - [Запросы и options](#запросы-и-options)
 - [Постоянные каналы](#постоянные-каналы)
 - [TLS](#tls)
+- [Middleware](#middleware)
 - [Конфигурация фреймера](#конфигурация-фреймера)
 - [Конфигурация движка](#конфигурация-движка)
 - [Изменение конфигурации во время работы](#изменение-конфигурации-во-время-работы)
@@ -286,6 +287,84 @@ TLS и **не превращает** транспорт MMA в HTTP или HTTPS
 Если `tlsByDefault = false`, TLS всё равно можно включить для отдельного вызова через `tls = true` в
 `once()` или `registerChannel()`. TLS-режим входит в ключ пула Once-соединений, поэтому обычное
 TCP-соединение не переиспользуется как TLS-соединение и наоборот.
+
+## Middleware
+
+Middleware вынесен в отдельный JVM-модуль `mkc_middleware` и интегрирован в `MkcEngine`. Контракты
+являются `suspend`, поэтому middleware может выполнять coroutine-based операции, например получать
+токен из хранилища приложения. Middleware выполняются последовательно в порядке регистрации.
+Каждый следующий элемент получает Request или Response, который вернул предыдущий элемент.
+
+`RequestMiddleware` применяется и к `Once`, и к channel-запросам. Для канала он запускается при
+первоначальном handshake `ChannelConnect`, а затем при каждом `ChannelMessage`. Pipeline
+`ResponseMiddleware` сейчас применяется только к ответам, возвращаемым `MkcEngine.once()`. Он не
+обрабатывает ответ handshake и входящие push-сообщения канала: они по-прежнему передаются через
+`registerChannelCallback()`.
+
+### Регистрация request middleware
+
+```kotlin
+import io.github.edestuss.mkc_middleware.request.RequestMiddleware
+
+val authRegistration = engine.registerOnceRequestMiddleware(
+    RequestMiddleware { context ->
+        // context.host, context.port, context.tls, context.channelId,
+        // context.opcode и context.requestId описывают текущую операцию.
+        context.request.copy().apply {
+            setOptionString("authorization", "Bearer $accessToken")
+        }
+    }
+).getOrThrow()
+
+try {
+    val response = engine.once(host, port, request).getOrThrow()
+} finally {
+    authRegistration.close()
+}
+```
+
+Для постоянных каналов используй `registerChannelRequestMiddleware()`. В context будет
+`channelId != null` как для handshake, так и для отправляемых сообщений. Middleware обязано
+сохранять opcode, версию протокола и request ID. Для handshake также должен сохраняться
+зарезервированный route `CHANNEL_CONNECT`.
+
+### Регистрация response middleware
+
+```kotlin
+import io.github.edestuss.mkc_core.commands.response.Response
+import io.github.edestuss.mkc_middleware.response.ResponseMiddleware
+
+val responseRegistration = engine.registerOnceResponseMiddleware(
+    ResponseMiddleware { context ->
+        val current = context.response
+        Response(
+            headers = current.headers,
+            payload = current.payload,
+            options = current.options,
+            route = current.route,
+        )
+    }
+).getOrThrow()
+```
+
+Response middleware может преобразовывать payload, options и route, но обязан сохранять response
+opcode, версию протокола и request ID. Пример выше ничего не меняет — он показывает pass-through
+реализацию; в теле можно разместить маппинг ответа или instrumentation.
+
+### Порядок, ошибки и жизненный цикл
+
+- Порядок выполнения совпадает с порядком регистрации. Middleware B получает результат middleware A.
+- Исключение middleware прекращает pipeline и возвращается как failure из операции движка.
+  CancellationException пробрасывается дальше и не превращается в обычную ошибку.
+- После каждого шага проверяются opcode, версия протокола и request ID. Нарушивший контракт
+  middleware отклоняется до отправки запроса или возврата ответа.
+- Каждый метод регистрации возвращает `Result<AutoCloseable>`. Вызови `close()` на handle, чтобы
+  удалить только соответствующий middleware. При закрытии движка все регистрации очищаются.
+- Pipeline использует snapshot списка middleware. Изменение реестра не меняет pipeline, который уже
+  выполняется.
+- Middleware — код приложения: не блокируй coroutine thread, не записывай секреты в логи и не
+  передавай credentials в незащищённых полях payload. Используй TLS и политику аутентификации
+  приложения там, где это необходимо.
 
 ## Конфигурация фреймера
 

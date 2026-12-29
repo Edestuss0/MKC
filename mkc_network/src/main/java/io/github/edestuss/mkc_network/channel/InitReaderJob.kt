@@ -24,46 +24,39 @@ internal fun initReaderJob(
     responseDecoder: MkcResponseStreamDecoder,
     messages: Channel<Response>,
     initCancelJob: () -> Unit,
-    close: () -> Unit
-): Job {
-    return scope.launch(Dispatchers.IO) {
+    close: () -> Unit,
+): Job = scope.launch(Dispatchers.IO) {
+    val buffer = ByteArray(1024 * 16)
+    try {
         socket.soTimeout = 0
-        val buffer = ByteArray(1024 * 16)
-        try {
-            val readBuffer = ByteBuffer.wrap(buffer)
-            while (socket.isConnected && !socket.isClosed) {
-                val count = input.read(buffer)
-                if (count == -1) {
-                    throw IOException("Server closed connection")
+        val readBuffer = ByteBuffer.wrap(buffer)
+        while (socket.isConnected && !socket.isClosed) {
+            val count = input.read(buffer)
+            if (count == -1) throw IOException("Server closed connection")
+            if (count == 0) continue
+            initCancelJob()
+
+            readBuffer.position(0)
+            readBuffer.limit(count)
+            val decodedResponses = responseDecoder.feed(readBuffer)
+
+            for (response in decodedResponses) {
+                if (response.headers.version != MMA_VERSION.toUByte()) {
+                    throw IllegalArgumentException("Invalid MMA version")
                 }
-                if (count == 0) continue
-                initCancelJob()
-
-                readBuffer.position(0)
-                readBuffer.limit(count)
-
-                val decodedResponses = responseDecoder.feed(readBuffer)
-
-                for (response in decodedResponses) {
-                    if (response.headers.version != MMA_VERSION.toUByte()) {
-                        throw IllegalArgumentException("Invalid MMA version")
-                    } else if (response.headers.reqId == handshakeReqId) {
-                        handshakeDeferred.complete(response)
-                    } else {
-                        messages.send(response)
-                    }
+                if (!handshakeDeferred.isCompleted && response.headers.reqId == handshakeReqId) {
+                    handshakeDeferred.complete(response)
+                } else {
+                    messages.send(response)
                 }
-
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handshakeDeferred.completeExceptionally(e)
-            if (!socket.isClosed) {
-                e.printStackTrace()
-            }
-        } finally {
-            close()
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        handshakeDeferred.completeExceptionally(e)
+        if (!socket.isClosed) e.printStackTrace()
+    } finally {
+        close()
     }
 }

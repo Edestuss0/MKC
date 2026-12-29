@@ -21,11 +21,11 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration
-
 
 internal class ChannelConnection(
     socket: Socket,
@@ -45,11 +45,12 @@ internal class ChannelConnection(
     private var readerJob: Job? = null
     private val messages = Channel<Response>(channelQueueCapacity.toInt())
     private var dispatcherJob: Job? = null
+
     @OptIn(ExperimentalAtomicApi::class)
     private val connectionState = AtomicReference(ConnectionState.Created)
-    private val handshakeDeferred: CompletableDeferred<Response> = CompletableDeferred()
+    private val handshakeDeferred = CompletableDeferred<Response>()
     private val callbacksSemaphore = Semaphore(maxHandlersInFlight.toInt())
-    private val callbacks = mutableListOf<Job>()
+    private val callbacks = ConcurrentHashMap.newKeySet<Job>()
 
     @OptIn(ExperimentalAtomicApi::class)
     suspend fun connect(request: Request): Result<Response> {
@@ -62,6 +63,7 @@ internal class ChannelConnection(
         if (!connectionState.compareAndSet(ConnectionState.Created, ConnectionState.Connecting)) {
             return Result.failure(IllegalStateException("Connection state isn't Created"))
         }
+
         readerJob = initReaderJob(
             socket = socket,
             scope = scope,
@@ -71,11 +73,11 @@ internal class ChannelConnection(
             responseDecoder = codec.newResponseStreamDecoder(),
             messages = messages,
             initCancelJob = { initCancelJob() },
-            close = { close() }
+            close = { close() },
         )
+
         try {
             write(request).getOrElse { throw it }
-
             val response = withTimeoutOrNull(connectTimeout) {
                 handshakeDeferred.await()
             } ?: throw TimeoutException("Channel connect timeout")
@@ -83,7 +85,6 @@ internal class ChannelConnection(
             if (response.headers.opcode != ResponseOpcode.ChannelConnected) {
                 throw IOException("Server rejected channel connection")
             }
-
             check(
                 connectionState.compareAndSet(
                     ConnectionState.Connecting,
@@ -99,9 +100,8 @@ internal class ChannelConnection(
                 onChannelCallback = onChannelCallback,
                 onCallbackFailure = onCallbackFailure,
                 callbacks = callbacks,
-                semaphore = callbacksSemaphore
+                semaphore = callbacksSemaphore,
             )
-
             return Result.success(response)
         } catch (e: CancellationException) {
             close()
@@ -125,12 +125,10 @@ internal class ChannelConnection(
         readerJob?.cancel()
         dispatcherJob?.cancel()
         messages.close()
-        callbacks.forEach {
-            it.cancel(
-                "Job has been canceled by connection",
-                IOException("Connection closed")
-            )
+        callbacks.forEach { callback ->
+            callback.cancel("Job has been canceled by connection", IOException("Connection closed"))
         }
+        callbacks.clear()
         connectionState.store(ConnectionState.Closed)
         onClose(this)
     }

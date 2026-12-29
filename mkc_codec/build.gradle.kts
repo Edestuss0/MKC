@@ -13,7 +13,7 @@ kotlin {
 }
 
 dependencies {
-    implementation(project(":mkc_core"))
+    api(project(":mkc_core"))
     testImplementation(libs.junit.junit)
     testImplementation(kotlin("test-junit"))
 }

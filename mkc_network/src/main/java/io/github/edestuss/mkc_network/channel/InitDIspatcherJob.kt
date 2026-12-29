@@ -3,12 +3,12 @@ package io.github.edestuss.mkc_network.channel
 import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.withContext
 import kotlin.coroutines.cancellation.CancellationException
 
 internal fun initDispatcherJob(
@@ -16,41 +16,41 @@ internal fun initDispatcherJob(
     messages: Channel<Response>,
     onChannelCallback: suspend (Response) -> Result<Unit>,
     onCallbackFailure: (Response, Throwable) -> Unit,
-    callbacks: MutableList<Job>,
-    semaphore: Semaphore
-): Job {
-    return scope.launch {
-        for (response in messages) {
-            if (
-                response.headers.opcode !=
-                ResponseOpcode.ChannelMessage
-            ) {
-                continue
+    callbacks: MutableSet<Job>,
+    semaphore: Semaphore,
+): Job = scope.launch {
+    for (response in messages) {
+        if (response.headers.opcode != ResponseOpcode.ChannelMessage) continue
+
+        semaphore.acquire()
+        var permitTransferred = false
+        try {
+            val callbackJob = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                try {
+                    onChannelCallback(response).exceptionOrNull()?.let { error ->
+                        runCatching { onCallbackFailure(response, error) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    runCatching { onCallbackFailure(response, e) }
+                }
             }
 
-            try {
-                val job = scope.launch {
-                    withContext(Dispatchers.IO) {
-                        semaphore.acquire()
-                        try {
-                            onChannelCallback(response).onFailure {
-                                onCallbackFailure(response, it)
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } finally {
-                            semaphore.release()
-                        }
-                    }
-                }
-                job.invokeOnCompletion {
-                    callbacks.remove(job)
-                }
-                callbacks.add(job)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                onCallbackFailure(response, e)
+            callbacks.add(callbackJob)
+            callbackJob.invokeOnCompletion {
+                callbacks.remove(callbackJob)
+                semaphore.release()
+            }
+            permitTransferred = true
+            callbackJob.start()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runCatching { onCallbackFailure(response, e) }
+        } finally {
+            if (!permitTransferred) {
+                semaphore.release()
             }
         }
     }

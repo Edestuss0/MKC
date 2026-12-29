@@ -12,5 +12,6 @@ kotlin {
     }
 }
 dependencies {
-    testImplementation(project(":mkc_codec"))
+    testImplementation(libs.junit)
+    testImplementation(kotlin("test-junit"))
 }
