@@ -11,7 +11,7 @@ class MkcChannel internal constructor(
     val id: Int,
     private val engine: MkcEngine,
     private val connection: ChannelConnection,
-    private val onRequestMiddleware: (Request) -> Result<Request>
+    private val onRequestMiddleware: suspend (Request) -> Result<Request>
 ) : AutoCloseable {
 
     override fun close() {

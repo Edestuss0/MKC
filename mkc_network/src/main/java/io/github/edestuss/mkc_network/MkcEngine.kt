@@ -9,8 +9,13 @@ import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import io.github.edestuss.mkc_core.request.ReservedRoutes
 import io.github.edestuss.mkc_core.request.displayName
 import io.github.edestuss.mkc_network.channel.MkcChannel
+import io.github.edestuss.mkc_network.middleware.MiddlewareRegistry
 import io.github.edestuss.mkc_network.middleware.RequestMiddleware
+import io.github.edestuss.mkc_network.middleware.RequestMiddlewareContext
 import io.github.edestuss.mkc_network.middleware.ResponseMiddleware
+import io.github.edestuss.mkc_network.middleware.ResponseMiddlewareContext
+import io.github.edestuss.mkc_network.middleware.executeRequestPipeline
+import io.github.edestuss.mkc_network.middleware.executeResponsePipeline
 import io.github.edestuss.mkc_network.transport.connectTcpSocket
 import io.github.edestuss.mkc_network.transport.connectTlsSocket
 import io.github.edestuss.mkc_network.transport.openTcpSocket
@@ -25,6 +30,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
@@ -65,9 +71,9 @@ class MkcEngine private constructor(
     private val sockets = mutableListOf<Socket>()
     private val onceConnectionCreationLocks =
         ConcurrentHashMap<OnceConnectionKey, Mutex>()
-    private val onceRequestMiddlewares = mutableListOf<RequestMiddleware>()
-    private val responseMiddlewares = mutableListOf<ResponseMiddleware>()
-    private val channelRequestMiddlewares = mutableListOf<RequestMiddleware>()
+    private val onceRequestMiddlewares = MiddlewareRegistry<RequestMiddleware>()
+    private val channelRequestMiddlewares = MiddlewareRegistry<RequestMiddleware>()
+    private val onceResponseMiddlewares = MiddlewareRegistry<ResponseMiddleware>()
 
     private fun acquireConnectionSlot(): Boolean =
         connectionSlots.tryAcquire()
@@ -85,16 +91,28 @@ class MkcEngine private constructor(
         codec.changeConfig(newConfig)
     }
 
-    fun registerOnceRequestMiddleware(middleware: RequestMiddleware) {
+    fun registerOnceRequestMiddleware(middleware: RequestMiddleware): Result<Unit> {
+        if (!isRunning) {
+            return Result.failure(IllegalStateException("Engine isn't running"))
+        }
         onceRequestMiddlewares.add(middleware)
+        return Result.success(Unit)
     }
 
-    fun registerChannelRequestMiddleware(middleware: RequestMiddleware) {
+    fun registerChannelRequestMiddleware(middleware: RequestMiddleware): Result<Unit> {
+        if (!isRunning) {
+            return Result.failure(IllegalStateException("Engine isn't running"))
+        }
         channelRequestMiddlewares.add(middleware)
+        return Result.success(Unit)
     }
 
-    fun registerResponseMiddleware(middleware: ResponseMiddleware) {
-        responseMiddlewares.add(middleware)
+    fun registerOnceResponseMiddleware(middleware: ResponseMiddleware): Result<Unit> {
+        if (!isRunning) {
+            return Result.failure(IllegalStateException("Engine isn't running"))
+        }
+        onceResponseMiddlewares.add(middleware)
+        return Result.success(Unit)
     }
 
     fun registerChannelCallback(route: String, callback: ChannelCallback): Result<Unit> {
@@ -152,6 +170,7 @@ class MkcEngine private constructor(
             withContext(Dispatchers.IO) {
                 rawSocket.close()
             }
+            releaseConnectionSlot()
             return Result.failure(IllegalStateException("Cannot create socket while client isn't running"))
         }
         val address = connectTcpSocket(
@@ -159,7 +178,10 @@ class MkcEngine private constructor(
             host,
             port,
             config.socketConnectTimeout
-        ).getOrElse { return Result.failure(it) }
+        ).getOrElse {
+            releaseConnectionSlot()
+            return Result.failure(it)
+        }
         val socket = if (!tls) {
             rawSocket
         } else {
@@ -168,7 +190,10 @@ class MkcEngine private constructor(
                 host,
                 port,
                 config.tlsConfig
-            ).getOrElse { return Result.failure(it) }
+            ).getOrElse {
+                releaseConnectionSlot()
+                return Result.failure(it)
+            }
             sockets.add(tls)
             tls
         }
@@ -212,8 +237,14 @@ class MkcEngine private constructor(
             if (req.headers.opcode != RequestOpcode.Once) {
                 return@withContext Result.failure(IllegalArgumentException("Request opcode must be Once"))
             }
-            val request =
-                invokeRequestMiddleware(req).getOrElse { return@withContext Result.failure(it) }
+            val request = executeRequestPipeline(
+                RequestMiddlewareContext.build(
+                    req,
+                    InetSocketAddress(host, port),
+                    tls,
+                    null
+                ), onceRequestMiddlewares.snapshot()
+            ).getOrElse { return@withContext Result.failure(it) }
             val effectiveProxy = proxy ?: config.defaultProxy
             val key = OnceConnectionKey(host, port, effectiveProxy, tls)
             val connectionResult = onceConnectionCreationLocks
@@ -242,9 +273,12 @@ class MkcEngine private constructor(
             }
 
             connection.request(request).onSuccess {
-                val response = runCatching { invokeResponseMiddleware(it) }.getOrElse {
-                    return@withContext Result.failure(it)
-                }.getOrElse { return@withContext Result.failure(it) }
+                val response = executeResponsePipeline(
+                    ResponseMiddlewareContext.build(
+                        it,
+                        InetSocketAddress(host, port), tls, null
+                    ), onceResponseMiddlewares.snapshot()
+                ).getOrElse { return@withContext Result.failure(it) }
                 return@withContext Result.success(response)
             }.onFailure {
                 return@withContext Result.failure(it)
@@ -263,11 +297,11 @@ class MkcEngine private constructor(
             if (!isRunning) {
                 return@withContext Result.failure(IllegalStateException("Engine isn't running"))
             }
-            if (!acquireConnectionSlot()) {
-                return@withContext Result.failure(IllegalStateException("Too many opened sockets"))
-            }
             if (!request.route.contentEquals(ReservedRoutes.ChannelConnect.displayName().toByteArray()) || request.headers.opcode != RequestOpcode.ChannelConnect) {
                 return@withContext Result.failure(IllegalArgumentException("Request doesn't match channel connect requirements"))
+            }
+            if (!acquireConnectionSlot()) {
+                return@withContext Result.failure(IllegalStateException("Too many opened sockets"))
             }
 
             val rawSocket = openTcpSocket(proxy ?: config.defaultProxy)
@@ -279,6 +313,7 @@ class MkcEngine private constructor(
                 withContext(Dispatchers.IO) {
                     rawSocket.close()
                 }
+                releaseConnectionSlot()
                 return@withContext Result.failure(IllegalStateException("Cannot create socket while client isn't running"))
             }
             val address = connectTcpSocket(
@@ -286,7 +321,10 @@ class MkcEngine private constructor(
                 host,
                 port,
                 config.socketConnectTimeout
-            ).getOrElse { return@withContext Result.failure(it) }
+            ).getOrElse {
+                releaseConnectionSlot()
+                return@withContext Result.failure(it)
+            }
             val socket = if (!tls) {
                 rawSocket
             } else {
@@ -295,7 +333,10 @@ class MkcEngine private constructor(
                     host,
                     port,
                     config.tlsConfig
-                ).getOrElse { return@withContext Result.failure(it) }
+                ).getOrElse {
+                    releaseConnectionSlot()
+                    return@withContext Result.failure(it)
+                }
                 sockets.add(tls)
                 tls
             }
@@ -330,7 +371,16 @@ class MkcEngine private constructor(
                     id = id,
                     connection = connection,
                     engine = this@MkcEngine,
-                    onRequestMiddleware = { invokeRequestMiddleware(it) }
+                    onRequestMiddleware = {
+                        executeRequestPipeline(
+                            context = RequestMiddlewareContext.build(
+                                request,
+                                address,
+                                tls,
+                                id
+                            ), channelRequestMiddlewares.snapshot()
+                        )
+                    }
                 )
                 channelConnections.put(id, channel)
                 return@withContext Result.success(response to channel)
@@ -340,30 +390,6 @@ class MkcEngine private constructor(
                 return@withContext Result.failure(IOException("Cannot connect to channel: ${response.payload.contentToString()}"))
             }
         }
-    }
-
-    private fun invokeRequestMiddleware(original: Request): Result<Request> {
-        var request = original
-        if (request.headers.opcode == RequestOpcode.Once) {
-            onceRequestMiddlewares.forEach {
-                request = runCatching { it.invoke(request) }.getOrElse { return Result.failure(it) }
-            }
-        } else {
-            channelRequestMiddlewares.forEach {
-                request = runCatching { it.invoke(request) }.getOrElse { return Result.failure(it) }
-            }
-        }
-
-        return Result.success(request)
-    }
-
-    private fun invokeResponseMiddleware(original: Response): Result<Response> {
-        var response = original
-        responseMiddlewares.forEach {
-            response = runCatching { it.invoke(response) }.getOrElse { return Result.failure(it) }
-        }
-
-        return Result.success(response)
     }
 
     override fun close() {
