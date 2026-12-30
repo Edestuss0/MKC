@@ -1,6 +1,7 @@
 plugins {
     id("java-library")
     alias(libs.plugins.jetbrains.kotlin.jvm)
+    id("maven-publish")
 }
 java {
     sourceCompatibility = JavaVersion.VERSION_11
@@ -14,4 +15,12 @@ kotlin {
 dependencies {
     testImplementation(libs.junit)
     testImplementation(kotlin("test-junit"))
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("maven") {
+            from(components["java"])
+        }
+    }
 }
