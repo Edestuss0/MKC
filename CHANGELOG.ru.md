@@ -5,6 +5,12 @@
 
 [English](CHANGELOG.md) · Русский
 
+## [0.2.2] - [0.2.0]
+
+### Изменено
+
+- Исправлена ошибка конфигурации в корневом build.gradle.kts
+
 ## [0.2.0] — [0.1.0]
 
 ### Добавлено
@@ -83,4 +89,5 @@
   и
   не HTTPS-клиент.
 
+[0.2.2]: https://github.com/Edestuss0/MKC/compare/v0.2.0...v0.2.2
 [0.2.0]: https://github.com/Edestuss0/MKC/compare/v0.1.0...v0.2.0

@@ -6,5 +6,6 @@ plugins {
 }
 
 allprojects {
-    group = "io.github.edestuss"
+    group = "com.github.Edestuss0.MKC"
+    version = System.getenv("VERSION") ?: "0.0.0-local"
 }
