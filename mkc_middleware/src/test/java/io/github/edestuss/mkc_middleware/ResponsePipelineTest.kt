@@ -32,6 +32,7 @@ class ResponsePipelineTest {
         address = InetSocketAddress("127.0.0.1", 8080),
         tls = true,
         channelId = null,
+        execute = { _ -> Result.failure(IllegalArgumentException("X")) }
     )
 
     @Test

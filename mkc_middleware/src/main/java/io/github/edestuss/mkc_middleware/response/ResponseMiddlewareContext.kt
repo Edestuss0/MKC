@@ -1,5 +1,6 @@
 package io.github.edestuss.mkc_middleware.response
 
+import io.github.edestuss.mkc_core.commands.request.Request
 import io.github.edestuss.mkc_core.commands.response.Response
 import io.github.edestuss.mkc_core.commands.response.ResponseOpcode
 import java.net.InetSocketAddress
@@ -10,6 +11,7 @@ data class ResponseMiddlewareContext(
     val tls: Boolean,
     val channelId: Int?,
     val response: Response,
+    val execute: suspend (Request) -> Result<Response>
 ) {
     val opcode: ResponseOpcode
         get() = response.headers.opcode
@@ -22,7 +24,8 @@ data class ResponseMiddlewareContext(
             response: Response,
             address: InetSocketAddress,
             tls: Boolean,
-            channelId: Int?
+            channelId: Int?,
+            execute: suspend (Request) -> Result<Response>
         ): ResponseMiddlewareContext {
             return ResponseMiddlewareContext(
                 host = address.hostString,
@@ -30,6 +33,7 @@ data class ResponseMiddlewareContext(
                 tls = tls,
                 channelId = channelId,
                 response = response,
+                execute = execute
             )
         }
     }

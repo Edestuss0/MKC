@@ -275,7 +275,9 @@ class MkcEngine private constructor(
                 val response = executeResponsePipeline(
                     ResponseMiddlewareContext.build(
                         it,
-                        InetSocketAddress(host, port), tls, null
+                        InetSocketAddress(host, port), tls, null, execute = { reqs ->
+                            once(host, port, reqs, proxy, tls)
+                        }
                     ), onceResponseMiddlewares.snapshot()
                 ).getOrElse { return@withContext Result.failure(it) }
                 return@withContext Result.success(response)

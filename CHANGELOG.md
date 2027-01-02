@@ -5,6 +5,12 @@ scheme; unreleased changes are listed separately from tagged releases.
 
 [English](CHANGELOG.md) · [Русский](CHANGELOG.ru.md)
 
+## [0.2.3] - [0.2.2]
+
+### Added
+
+- Added possibility of executing Once requests from Response's Middleware
+
 ## [0.2.2] - [0.2.0]
 
 ### Added
@@ -93,5 +99,6 @@ history before the `v0.1.0` tag.
 - MKC implements the MMA binary protocol directly over TCP, optionally protected by TLS. It is not
   an HTTP or HTTPS client.
 
+[0.2.3]: https://github.com/Edestuss0/MKC/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Edestuss0/MKC/compare/v0.2.0...v0.2.2
 [0.2.0]: https://github.com/Edestuss0/MKC/compare/v0.1.0...v0.2.0
